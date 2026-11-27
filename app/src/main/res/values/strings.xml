@@ -1,0 +1,9 @@
+<resources>
+    <string name="app_name" translatable="false">Claude-Lite</string>
+    <string name="error_copy">Please select and copy text manually</string>
+    <string name="download">Download started:</string>
+    <string name="download_saved">Saved to Downloads:</string>
+    <string name="download_failed">Download failed</string>
+    <string name="no_app_for_link">No app found to open this link</string>
+    <string name="mic_permission_denied">Microphone permission denied</string>
+</resources>

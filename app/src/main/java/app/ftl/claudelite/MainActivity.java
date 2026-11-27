@@ -1,0 +1,894 @@
+/*
+Copyright (c) 2017-2019 Divested Computing Group
+This program is free software: you can redistribute it and/or modify
+it under the terms of the GNU General Public License as published by
+the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+This program is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+GNU General Public License for more details.
+You should have received a copy of the GNU General Public License
+along with this program.  If not, see <https://www.gnu.org/licenses/>.
+*/
+package app.ftl.claudelite;
+
+import static android.webkit.WebView.HitTestResult.IMAGE_TYPE;
+import android.Manifest;
+import android.annotation.SuppressLint;
+import android.annotation.TargetApi;
+import android.app.Activity;
+import android.app.AlertDialog;
+import android.app.DownloadManager;
+import android.content.ContentResolver;
+import android.content.ContentValues;
+import android.content.Context;
+import android.content.Intent;
+import android.content.pm.PackageManager;
+import android.graphics.Rect;
+
+import android.media.MediaScannerConnection;
+import android.os.Build;
+import android.os.Bundle;
+import android.os.Environment;
+import android.provider.MediaStore;
+import android.util.Base64;
+import android.util.Log;
+import android.view.ContextMenu;
+import android.view.KeyEvent;
+import android.view.View;
+import android.view.Window;
+import android.view.WindowManager;
+import android.webkit.ConsoleMessage;
+import android.webkit.CookieManager;
+import android.webkit.MimeTypeMap;
+import android.webkit.URLUtil;
+import android.webkit.WebChromeClient;
+import android.webkit.WebResourceError;
+import android.webkit.WebResourceRequest;
+import android.webkit.WebSettings;
+import android.webkit.WebView;
+import android.webkit.WebViewClient;
+import android.widget.Toast;
+import android.webkit.ValueCallback;
+import android.net.Uri;
+
+import androidx.webkit.URLUtilCompat;
+import androidx.webkit.WebViewCompat;
+import androidx.webkit.WebViewFeature;
+
+import org.json.JSONObject;
+
+
+import java.io.File;
+import java.io.FileOutputStream;
+import java.io.IOException;
+import java.io.OutputStream;
+import java.text.SimpleDateFormat;
+import java.util.Collections;
+import java.util.Date;
+import java.util.Locale;
+
+public class MainActivity extends Activity {
+
+    private WebView chatWebView = null;
+    private WebSettings chatWebSettings = null;
+    private CookieManager chatCookieManager = null;
+    private final Context context = this;
+    private static final String TAG = "ClaudeLite";
+    private String urlToLoad = "https://claude.ai/new";
+    private static final String THEME_JS_OBJECT = "claudeLiteTheme";
+    private static final String PREFS = "claude_lite";
+    private AssetCache assetCache;
+    private boolean focusPromptPending = false;  //opened as the digital assistant, focus the prompt once the page is ready
+    private final android.os.Handler barHandler = new android.os.Handler(android.os.Looper.getMainLooper());
+    private final Runnable barSampler = this::sampleBars;
+    private android.graphics.Bitmap barPixel;
+    private boolean barSampling = false;
+    private int pageColor = 0xFFFFFFFF;
+    private int lastStatusColor = 0;
+    private int lastNavColor = 0;
+    private int lastLight = -1;
+    private int barTargetStatus = 0;
+    private int barTargetNav = 0;
+    private long barDeadline = 0;
+    private boolean barLoop = false;
+
+    private ValueCallback<Uri[]> mUploadMessage;
+    private final static int FILE_CHOOSER_REQUEST_CODE = 1;
+    private final static int STORAGE_PERMISSION_REQUEST_CODE = 101;
+
+    private static final String ORIGIN = "https://claude.ai";
+    private static final String DOWNLOAD_JS_OBJECT = "claudeLiteDownload";
+    //Hosts that stay inside the app. Links to anything else open in the default browser.
+    private static final String[] IN_APP_HOSTS = {"claude.ai", "claude.com", "anthropic.com", "accounts.google.com",
+            "appleid.apple.com", "stripe.com", "hcaptcha.com", "cloudflare.com"};
+
+    private android.webkit.PermissionRequest pendingPermissionRequest;  //waits for the RECORD_AUDIO runtime permission
+    private String[] pendingBlobDownload;  //url, filename, mimetype waiting for the storage permission
+
+    @Override
+    protected void onPause() {
+        if (chatCookieManager!=null) chatCookieManager.flush();
+        super.onPause();
+    }
+
+    @Override
+    protected void onCreate(Bundle savedInstanceState) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            setTheme(android.R.style.Theme_DeviceDefault_DayNight);
+        }
+        requestWindowFeature(Window.FEATURE_NO_TITLE);
+        super.onCreate(savedInstanceState);
+        setContentView(R.layout.activity_main);
+
+        //Create the WebView
+        chatWebView = findViewById(R.id.chatWebView);
+        assetCache = new AssetCache(getApplicationContext());
+        pageColor = savedBarColor();
+        chatWebView.setBackgroundColor(pageColor);
+        applySystemBars(pageColor, navFor(pageColor));
+        registerForContextMenu(chatWebView);
+
+        //Set cookie options
+        chatCookieManager = CookieManager.getInstance();
+        chatCookieManager.setAcceptCookie(true);
+        chatCookieManager.setAcceptThirdPartyCookies(chatWebView, true);  //the login captcha runs in a third-party frame
+
+        registerForContextMenu(chatWebView);
+
+        chatWebView.setWebChromeClient(new WebChromeClient(){
+            @Override
+            public boolean onConsoleMessage(ConsoleMessage consoleMessage) {
+                if (consoleMessage.message().contains("NotAllowedError: Write permission denied.")) {  //this error occurs when user copies to clipboard
+                    Toast.makeText(context, R.string.error_copy,Toast.LENGTH_LONG).show();
+                    return true;
+                }
+                return false;
+            }
+
+            @Override
+            public boolean onShowFileChooser(WebView webView, ValueCallback<Uri[]> filePathCallback, FileChooserParams fileChooserParams) {
+                //ACTION_GET_CONTENT grants access to the picked file, no storage permission needed
+                if (mUploadMessage != null) {
+                    mUploadMessage.onReceiveValue(null);
+                    mUploadMessage = null;
+                }
+
+                mUploadMessage = filePathCallback;
+
+                //createIntent() carries the accept types the page asked for
+                Intent intent = null;
+                try {
+                    intent = fileChooserParams.createIntent();
+                } catch (RuntimeException e) {
+                    Log.w(TAG, "[onShowFileChooser] createIntent failed", e);
+                }
+                if (intent == null) {
+                    intent = new Intent(Intent.ACTION_GET_CONTENT);
+                    intent.addCategory(Intent.CATEGORY_OPENABLE);
+                    intent.setType("*/*");
+                }
+                if (fileChooserParams.getMode() == FileChooserParams.MODE_OPEN_MULTIPLE) {
+                    intent.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
+                }
+                try {
+                    startActivityForResult(intent, FILE_CHOOSER_REQUEST_CODE);
+                } catch (android.content.ActivityNotFoundException e) {
+                    mUploadMessage.onReceiveValue(null);
+                    mUploadMessage = null;
+                }
+                return true;
+            }
+
+            //Sign-in with Google opens a popup that talks back to the page, so it needs a real child window
+            @Override
+            public boolean onCreateWindow(WebView view, boolean isDialog, boolean isUserGesture, android.os.Message resultMsg) {
+                return openPopup(resultMsg);
+            }
+
+            @Override
+            public void onCloseWindow(WebView window) {
+                if (window == popupView) barHandler.post(() -> closePopup());  //never destroy a WebView inside its own callback
+            }
+
+            @Override
+            public void onPermissionRequest(final android.webkit.PermissionRequest request) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                    if (request.getResources().length > 0 && request.getResources()[0].equals(android.webkit.PermissionRequest.RESOURCE_AUDIO_CAPTURE)) {
+                        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
+                            request.grant(request.getResources());
+                        } else {
+                            // Keep the request and answer it in onRequestPermissionsResult, otherwise the first recording never starts
+                            if (pendingPermissionRequest != null) pendingPermissionRequest.deny();
+                            pendingPermissionRequest = request;
+                            requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO}, 123);
+                        }
+                    } else {
+                        request.deny();
+                    }
+                } else {
+                    request.grant(request.getResources()); // For older Android versions, permissions are granted at install time
+                }
+            }
+
+        });  //needed to share link
+
+        chatWebView.setWebViewClient(new WebViewClient() {
+            //Static Claude files come from the disk cache, analytics requests are dropped
+            @Override
+            public android.webkit.WebResourceResponse shouldInterceptRequest(WebView view, WebResourceRequest request) {
+                return assetCache.intercept(request);
+            }
+
+            //Links to other sites open in the browser. Redirects stay, so sign-in and SSO keep working.
+            @Override
+            public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
+                return routeExternal(request, false);
+            }
+
+            @Override
+            public void onPageFinished(WebView view, String url) {
+                super.onPageFinished(view, url);
+                scheduleBarSample();
+                if (focusPromptPending) {
+                    focusPromptPending = false;
+                    focusPrompt();
+                }
+            }
+
+            //WebResourceError is API 23+, and the framework only calls this overload on API 23+
+            @TargetApi(Build.VERSION_CODES.M)
+            @Override
+            public void onReceivedError(WebView view, WebResourceRequest request, WebResourceError error) {
+                if (request != null && request.isForMainFrame()) {
+                    Log.w(TAG, "[onReceivedError] " + error.getErrorCode() + ": " + error.getDescription() + " @ " + request.getUrl());
+                }
+            }
+        });
+
+        chatWebView.setDownloadListener((url, userAgent, contentDisposition, mimetype, contentLength) -> {
+            if (url.startsWith("blob:")) {  //DownloadManager only handles http(s), e.g. generated images are blobs
+                downloadBlob(url, URLUtilCompat.getFilenameFromContentDisposition(contentDisposition), mimetype);
+                return;
+            }
+            Uri source = Uri.parse(url);
+            Log.d(TAG,"DownloadManager: " + url);
+            DownloadManager.Request request = new DownloadManager.Request(source);
+            request.addRequestHeader("Cookie", CookieManager.getInstance().getCookie(url));
+            request.addRequestHeader("Accept", "text/html, application/xhtml+xml, *" + "/" + "*");
+            request.addRequestHeader("Accept-Language", "en-US,en;q=0.9");
+            request.addRequestHeader("Referer", url);
+            request.setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED); //Notify client once download is completed!
+            String filename = URLUtilCompat.getFilenameFromContentDisposition(contentDisposition);
+            if (filename == null) filename = URLUtilCompat.guessFileName(url, contentDisposition, mimetype);  // only if getFilenameFromContentDisposition does not work and returns null
+            request.setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, filename);
+            Toast.makeText(this, getString(R.string.download) + "\n" + filename, Toast.LENGTH_SHORT).show();
+            DownloadManager dm = (DownloadManager) getSystemService(DOWNLOAD_SERVICE);
+            assert dm != null;
+            dm.enqueue(request);
+        });
+
+        //Bridge used by downloadBlob(). Only the Claude origin can post to it.
+        if (WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER)) {
+            WebViewCompat.addWebMessageListener(chatWebView, DOWNLOAD_JS_OBJECT, Collections.singleton(ORIGIN),
+                    (view, message, sourceOrigin, isMainFrame, replyProxy) -> onBlobReceived(message.getData()));
+        }
+        //Pages often revoke a blob URL right after starting the download, before downloadBlob() can read it
+        if (WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
+            WebViewCompat.addDocumentStartJavaScript(chatWebView,
+                    "(function(){var revoke=URL.revokeObjectURL;" +
+                    "URL.revokeObjectURL=function(u){setTimeout(function(){revoke.call(URL,u);},60000);};})();",
+                    Collections.singleton(ORIGIN));
+        }
+
+        //Element blocker button in the page header, next to the incognito icon
+        if (WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
+            WebViewCompat.addDocumentStartJavaScript(chatWebView, readAsset("element_blocker.js"),
+                    Collections.singleton(ORIGIN));
+        }
+
+        //System bars follow the page colour, which Claude switches between light and dark itself
+        if (WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER)
+                && WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
+            WebViewCompat.addWebMessageListener(chatWebView, THEME_JS_OBJECT, Collections.singleton(ORIGIN),
+                    (view, message, sourceOrigin, isMainFrame, replyProxy) -> onPageColor(message.getData()));
+            WebViewCompat.addDocumentStartJavaScript(chatWebView, readAsset("theme_sync.js"),
+                    Collections.singleton(ORIGIN));
+        }
+
+        //Set more options
+        chatWebSettings = chatWebView.getSettings();
+        //Enable some WebView features
+        //Set once at startup and kept. Hides the WebView markers so Google sign-in is accepted.
+        chatWebSettings.setUserAgentString(modUserAgent());
+        chatWebSettings.setJavaScriptEnabled(true);
+        chatWebSettings.setCacheMode(WebSettings.LOAD_DEFAULT);
+        chatWebSettings.setDomStorageEnabled(true);
+        //Disable some WebView features
+        chatWebSettings.setAllowContentAccess(false);
+        chatWebSettings.setAllowFileAccess(false);
+        chatWebSettings.setBuiltInZoomControls(false);
+        chatWebSettings.setDatabaseEnabled(false);
+        chatWebSettings.setDisplayZoomControls(false);
+        chatWebSettings.setSaveFormData(false);
+        chatWebSettings.setGeolocationEnabled(false);
+        chatWebSettings.setMixedContentMode(WebSettings.MIXED_CONTENT_NEVER_ALLOW);
+        chatWebSettings.setSupportMultipleWindows(true);
+        chatWebSettings.setJavaScriptCanOpenWindowsAutomatically(true);
+
+        //Load Claude
+        Uri start = viewTarget(getIntent());
+        if (start != null) urlToLoad = start.toString();
+        focusPromptPending = isAssistIntent(getIntent());
+        chatWebView.loadUrl(urlToLoad);
+    }
+
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        if (chatWebView == null) return;
+        Uri target = viewTarget(intent);
+        if (target != null) {
+            closePopup();
+            chatWebView.loadUrl(target.toString());
+        } else if (isAssistIntent(intent)) {
+            focusPrompt();
+        }
+    }
+
+    //A claude.ai link (e.g. the sign-in link from the email) opened with this app
+    private static Uri viewTarget(Intent intent) {
+        if (intent == null || !Intent.ACTION_VIEW.equals(intent.getAction())) return null;
+        Uri u = intent.getData();
+        if (u == null || !"https".equals(u.getScheme()) || u.getHost() == null) return null;
+        String h = u.getHost();
+        return h.equals("claude.ai") || h.endsWith(".claude.ai") ? u : null;
+    }
+
+    private static boolean isInApp(Uri uri) {
+        String scheme = uri.getScheme();
+        if (scheme == null) return true;
+        if (!"https".equals(scheme) && !"http".equals(scheme)) {
+            return "about".equals(scheme) || "blob".equals(scheme) || "data".equals(scheme) || "javascript".equals(scheme);
+        }
+        String host = uri.getHost();
+        if (host == null) return true;
+        for (String h : IN_APP_HOSTS) {
+            if (host.equals(h) || host.endsWith("." + h)) return true;
+        }
+        return false;
+    }
+
+    //Returns true when the request was handed to another app
+    private boolean routeExternal(WebResourceRequest request, boolean popup) {
+        Uri uri = request.getUrl();
+        if (isInApp(uri)) return false;
+        boolean redirect = Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && request.isRedirect();
+        if (redirect) return false;
+        if (!popup && !request.hasGesture()) return false;
+        openExternal(uri);
+        if (popup) barHandler.post(() -> closePopup());
+        return true;
+    }
+
+    private void openExternal(Uri uri) {
+        try {
+            startActivity(new Intent(Intent.ACTION_VIEW, uri).addCategory(Intent.CATEGORY_BROWSABLE));
+        } catch (android.content.ActivityNotFoundException e) {
+            Toast.makeText(context, R.string.no_app_for_link, Toast.LENGTH_SHORT).show();
+        }
+    }
+
+    private WebView popupView = null;
+
+    private boolean openPopup(android.os.Message resultMsg) {
+        closePopup();
+        WebView popup = new WebView(context);
+        WebSettings ps = popup.getSettings();
+        ps.setJavaScriptEnabled(true);
+        ps.setDomStorageEnabled(true);
+        ps.setAllowContentAccess(false);
+        ps.setAllowFileAccess(false);
+        ps.setSaveFormData(false);
+        ps.setUserAgentString(chatWebSettings.getUserAgentString());
+        popup.setBackgroundColor(pageColor);
+        CookieManager.getInstance().setAcceptThirdPartyCookies(popup, true);
+        popup.setWebViewClient(new WebViewClient() {
+            @Override
+            public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
+                return routeExternal(request, true);
+            }
+        });
+        popup.setWebChromeClient(new WebChromeClient() {
+            @Override
+            public void onCloseWindow(WebView window) {
+                barHandler.post(() -> closePopup());
+            }
+        });
+        android.view.ViewGroup root = findViewById(R.id.root);
+        root.addView(popup, new android.widget.FrameLayout.LayoutParams(
+                android.view.ViewGroup.LayoutParams.MATCH_PARENT, android.view.ViewGroup.LayoutParams.MATCH_PARENT));
+        popupView = popup;
+        WebView.WebViewTransport transport = (WebView.WebViewTransport) resultMsg.obj;
+        transport.setWebView(popup);
+        resultMsg.sendToTarget();
+        return true;
+    }
+
+    private void closePopup() {
+        if (popupView == null) return;
+        WebView popup = popupView;
+        popupView = null;
+        android.view.ViewParent parent = popup.getParent();
+        if (parent instanceof android.view.ViewGroup) ((android.view.ViewGroup) parent).removeView(popup);
+        popup.stopLoading();
+        popup.destroy();
+        if (chatWebView != null) CookieManager.getInstance().flush();
+    }
+
+    private static boolean isAssistIntent(Intent intent) {
+        return intent != null && Intent.ACTION_ASSIST.equals(intent.getAction());
+    }
+
+    //Opened from the home long-press: put the cursor in the prompt box, the page may still be rendering
+    private void focusPrompt() {
+        chatWebView.evaluateJavascript("(function(){var n=0;(function t(){"
+                + "var e=document.querySelector('[data-testid=\"chat-input\"],div.ProseMirror[contenteditable=\"true\"],#static-composer-input,textarea');"
+                + "if(e){e.focus();return;}if(++n<60)setTimeout(t,250);})();})();", null);
+    }
+
+    private boolean isNight() {
+        return (getResources().getConfiguration().uiMode & android.content.res.Configuration.UI_MODE_NIGHT_MASK)
+                == android.content.res.Configuration.UI_MODE_NIGHT_YES;
+    }
+
+    //Last page colour per system theme, so the bars are right before the page has loaded
+    private int savedBarColor() {
+        boolean night = isNight();
+        return getSharedPreferences(PREFS, MODE_PRIVATE)
+                .getInt(night ? "bar_dark" : "bar_light", night ? 0xFF191919 : 0xFFFFFFFF);
+    }
+
+    private void onPageColor(String css) {
+        int color = parseCssColor(css);
+        if (color == 0) return;
+        pageColor = color;
+        if (chatWebView != null) chatWebView.setBackgroundColor(color);
+        getSharedPreferences(PREFS, MODE_PRIVATE).edit()
+                .putInt(isNight() ? "bar_dark" : "bar_light", color).apply();
+        applySystemBars(color, navFor(color));
+        scheduleBarSample();
+    }
+
+    private static int parseCssColor(String css) {
+        if (css == null) return 0;
+        java.util.regex.Matcher m = java.util.regex.Pattern
+                .compile("rgba?\\(\\s*(\\d+)[,\\s]+(\\d+)[,\\s]+(\\d+)(?:[,/\\s]+([\\d.]+))?\\s*\\)").matcher(css);
+        if (!m.find()) return 0;
+        try {
+            if (m.group(4) != null && Float.parseFloat(m.group(4)) < 0.5f) return 0;  //transparent
+            return 0xFF000000 | ((Integer.parseInt(m.group(1)) & 0xFF) << 16)
+                    | ((Integer.parseInt(m.group(2)) & 0xFF) << 8) | (Integer.parseInt(m.group(3)) & 0xFF);
+        } catch (NumberFormatException e) {
+            return 0;
+        }
+    }
+
+    private static boolean isLight(int color) {
+        return (android.graphics.Color.red(color) * 299 + android.graphics.Color.green(color) * 587
+                + android.graphics.Color.blue(color) * 114) / 1000 > 140;
+    }
+
+    private static int navFor(int page) {
+        return page;  //Claude uses one surface colour for the page and the composer area
+    }
+
+    private static boolean differs(int a, int b) {
+        return Math.abs(android.graphics.Color.red(a) - android.graphics.Color.red(b)) >= 4
+                || Math.abs(android.graphics.Color.green(a) - android.graphics.Color.green(b)) >= 4
+                || Math.abs(android.graphics.Color.blue(a) - android.graphics.Color.blue(b)) >= 4;
+    }
+
+    private void scheduleBarSample() {
+        barDeadline = android.os.SystemClock.uptimeMillis() + 1000;
+        if (barLoop) return;
+        barLoop = true;
+        barHandler.post(barSampler);
+    }
+
+    private static int lum(int c) {
+        return android.graphics.Color.red(c) * 299 + android.graphics.Color.green(c) * 587 + android.graphics.Color.blue(c) * 114;
+    }
+
+    private static int approach(int cur, int target) {
+        if (cur == 0 || cur == target) return target;
+        int out = 0xFF000000;
+        for (int shift = 16; shift >= 0; shift -= 8) {
+            int c = (cur >> shift) & 0xFF;
+            int t = (target >> shift) & 0xFF;
+            int d = t - c;
+            out |= (Math.abs(d) <= 2 ? t : c + d / 2) << shift;
+        }
+        return out;
+    }
+
+    private static int dimmed(int base, int top, int page) {
+        int out = 0xFF000000;
+        for (int shift = 16; shift >= 0; shift -= 8) {
+            float f = Math.min(1f, ((top >> shift) & 0xFF) / (float) Math.max(1, (page >> shift) & 0xFF));
+            out |= Math.round(((base >> shift) & 0xFF) * f) << shift;
+        }
+        return out;
+    }
+
+    private void barStep(int targetStatus, int targetNav) {
+        long now = android.os.SystemClock.uptimeMillis();
+        if (targetStatus != barTargetStatus || targetNav != barTargetNav) {
+            barTargetStatus = targetStatus;
+            barTargetNav = targetNav;
+            barDeadline = Math.max(barDeadline, now + 400);
+        }
+        int status = approach(lastStatusColor, targetStatus);
+        int nav = approach(lastNavColor, targetNav);
+        applySystemBars(status, nav);
+        barSampling = false;
+        if (now < barDeadline || status != targetStatus || nav != targetNav) {
+            barHandler.postDelayed(barSampler, 24);
+        } else {
+            barLoop = false;
+        }
+    }
+
+    private interface PixelListener {
+        void onPixel(int color);
+    }
+
+    private void samplePixel(int x, int y, PixelListener listener) {
+        try {
+            android.view.PixelCopy.request(getWindow(), new Rect(x, y, x + 1, y + 1), barPixel,
+                    result -> listener.onPixel(result == android.view.PixelCopy.SUCCESS
+                            ? (barPixel.getPixel(0, 0) | 0xFF000000) : 0),
+                    barHandler);
+        } catch (IllegalArgumentException e) {
+            listener.onPixel(0);
+        }
+    }
+
+    private void sampleBars() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O || chatWebView == null
+                || !chatWebView.isShown() || chatWebView.getWidth() < 16 || chatWebView.getHeight() < 16) {
+            barLoop = false;
+            return;
+        }
+        if (barSampling) {
+            barHandler.postDelayed(barSampler, 24);
+            return;
+        }
+        if (barPixel == null) barPixel = android.graphics.Bitmap.createBitmap(1, 1, android.graphics.Bitmap.Config.ARGB_8888);
+        int[] loc = new int[2];
+        chatWebView.getLocationInWindow(loc);
+        final int x = loc[0] + 6;
+        final int topY = loc[1] + 3;
+        final int bottomY = loc[1] + chatWebView.getHeight() - 3;
+        barSampling = true;
+        samplePixel(x, topY, top -> {
+            if (top == 0) {
+                barSampling = false;
+                barLoop = false;
+                return;
+            }
+            if (!differs(top, pageColor)) {
+                barStep(pageColor, navFor(pageColor));
+                return;
+            }
+            samplePixel(x, bottomY, bottom -> {
+                int estimate = dimmed(navFor(pageColor), top, pageColor);
+                barStep(top, bottom != 0 && lum(bottom) > lum(estimate) ? bottom : estimate);
+            });
+        });
+    }
+
+    private static final class BarsBackground extends android.graphics.drawable.Drawable {
+        private final View root;
+        private final int top;
+        private final int bottom;
+        private final android.graphics.Paint paint = new android.graphics.Paint();
+
+        BarsBackground(View root, int top, int bottom) {
+            this.root = root;
+            this.top = top;
+            this.bottom = bottom;
+        }
+
+        @Override
+        public void draw(android.graphics.Canvas canvas) {
+            Rect b = getBounds();
+            int inset = root == null ? 0 : root.getPaddingBottom();
+            paint.setColor(top);
+            canvas.drawRect(b.left, b.top, b.right, b.bottom - inset, paint);
+            paint.setColor(bottom);
+            canvas.drawRect(b.left, b.bottom - inset, b.right, b.bottom, paint);
+        }
+
+        @Override
+        public void setAlpha(int alpha) {
+        }
+
+        @Override
+        public void setColorFilter(android.graphics.ColorFilter colorFilter) {
+        }
+
+        @SuppressWarnings("deprecation")
+        @Override
+        public int getOpacity() {
+            return android.graphics.PixelFormat.OPAQUE;
+        }
+    }
+
+    @SuppressWarnings("deprecation")
+    private void applySystemBars(int status, int nav) {
+        if (status == lastStatusColor && nav == lastNavColor) return;
+        lastStatusColor = status;
+        lastNavColor = nav;
+        int light = (isLight(status) ? 1 : 0) | (isLight(nav) ? 2 : 0);
+        boolean appearanceChanged = light != lastLight;
+        lastLight = light;
+        Window window = getWindow();
+        window.addFlags(WindowManager.LayoutParams.FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS);
+        window.setBackgroundDrawable(new BarsBackground(chatWebView == null ? null : (View) chatWebView.getParent(), status, nav));
+        window.setStatusBarColor(status);
+        window.setNavigationBarColor(nav);
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) window.setNavigationBarContrastEnforced(false);
+
+        if (!appearanceChanged) return;
+        boolean lightStatus = isLight(status);
+        boolean lightNav = isLight(nav);
+        View decor = window.getDecorView();
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            android.view.WindowInsetsController controller = window.getInsetsController();
+            if (controller != null) {
+                int s = android.view.WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS;
+                int n = android.view.WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS;
+                controller.setSystemBarsAppearance(lightStatus ? s : 0, s);
+                controller.setSystemBarsAppearance(lightNav ? n : 0, n);
+            }
+        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            int flags = decor.getSystemUiVisibility();
+            flags = lightStatus ? flags | View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR : flags & ~View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR;
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                flags = lightNav ? flags | View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR : flags & ~View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR;
+            }
+            decor.setSystemUiVisibility(flags);
+        }
+    }
+
+    @Override
+    public boolean dispatchTouchEvent(android.view.MotionEvent ev) {
+        int action = ev.getActionMasked();
+        if (action == android.view.MotionEvent.ACTION_UP || action == android.view.MotionEvent.ACTION_CANCEL) scheduleBarSample();
+        return super.dispatchTouchEvent(ev);
+    }
+
+    @Override
+    public boolean dispatchKeyEvent(KeyEvent event) {
+        if (event.getAction() == KeyEvent.ACTION_UP) scheduleBarSample();
+        return super.dispatchKeyEvent(event);
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        scheduleBarSample();
+    }
+
+    @Override
+    protected void onDestroy() {
+        closePopup();
+        super.onDestroy();
+    }
+
+    @Override
+    public boolean onKeyDown(int keyCode, KeyEvent event) {
+        //Credit (CC BY-SA 3.0): https://stackoverflow.com/a/6077173
+        if (event.getAction() == KeyEvent.ACTION_DOWN) {
+            switch (keyCode) {
+                case KeyEvent.KEYCODE_BACK:
+                    if (popupView != null) {
+                        if (popupView.canGoBack()) popupView.goBack();
+                        else closePopup();
+                        return true;
+                    }
+                    String current = chatWebView.getUrl();
+                    if (chatWebView.canGoBack() && current != null && !current.equals("about:blank")) {
+                        chatWebView.goBack();
+                    } else {
+                        finish();
+                    }
+                    return true;
+            }
+        }
+        return super.onKeyDown(keyCode, event);
+    }
+
+    private String readAsset(String name) {
+        try (java.io.InputStream in = getAssets().open(name)) {
+            java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream();
+            byte[] buffer = new byte[8192];
+            int read;
+            while ((read = in.read(buffer)) > 0) out.write(buffer, 0, read);
+            return out.toString("UTF-8");
+        } catch (IOException e) {
+            Log.e(TAG, "[readAsset] " + name, e);
+            return "";
+        }
+    }
+
+    //A blob URL only exists inside the page that created it, so the page reads it and posts the bytes back
+    private void downloadBlob(String url, String filename, String mimetype) {
+        if (!url.startsWith("blob:" + ORIGIN + "/") || !WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER)) {
+            Log.w(TAG, "[downloadBlob] Unsupported blob download: " + url);
+            Toast.makeText(context, R.string.download_failed, Toast.LENGTH_SHORT).show();
+            return;
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && Build.VERSION.SDK_INT < Build.VERSION_CODES.Q
+                && checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE) != PackageManager.PERMISSION_GRANTED) {
+            pendingBlobDownload = new String[]{url, filename, mimetype};
+            requestPermissions(new String[]{Manifest.permission.WRITE_EXTERNAL_STORAGE}, STORAGE_PERMISSION_REQUEST_CODE);
+            return;
+        }
+        Log.d(TAG, "[downloadBlob] " + url);
+        String js = "(function(){" +
+                "var post=function(m){" + DOWNLOAD_JS_OBJECT + ".postMessage(JSON.stringify(m));};" +
+                "fetch(" + JSONObject.quote(url) + ")" +
+                ".then(function(r){return r.blob();})" +
+                ".then(function(b){" +
+                "var fr=new FileReader();" +
+                "fr.onload=function(){post({name:" + JSONObject.quote(filename == null ? "" : filename) +
+                ",type:b.type||" + JSONObject.quote(mimetype == null ? "" : mimetype) + ",data:fr.result});};" +
+                "fr.onerror=function(){post({error:String(fr.error)});};" +
+                "fr.readAsDataURL(b);})" +
+                ".catch(function(e){post({error:String(e)});});" +
+                "})();";
+        chatWebView.evaluateJavascript(js, null);
+    }
+
+    private void onBlobReceived(String json) {
+        new Thread(() -> {  //decoding and writing a large image would block the UI thread
+            try {
+                JSONObject blob = new JSONObject(json);
+                if (blob.has("error")) throw new IOException(blob.getString("error"));
+                String mimetype = blob.optString("type");
+                String data = blob.getString("data");
+                byte[] bytes = Base64.decode(data.substring(data.indexOf(',') + 1), Base64.DEFAULT);
+                String filename = blobFilename(blob.optString("name"), mimetype);
+                String saved = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q
+                        ? saveToMediaStore(bytes, filename, mimetype)
+                        : saveToDownloadsDir(bytes, filename, mimetype);
+                runOnUiThread(() -> Toast.makeText(context, getString(R.string.download_saved) + "\n" + saved, Toast.LENGTH_SHORT).show());
+            } catch (Exception e) {
+                Log.e(TAG, "[onBlobReceived] Saving blob failed", e);
+                runOnUiThread(() -> Toast.makeText(context, R.string.download_failed, Toast.LENGTH_SHORT).show());
+            }
+        }).start();
+    }
+
+    private static String blobFilename(String name, String mimetype) {
+        name = name.replaceAll("[/\\\\:]", "_");  //never let the page pick a directory
+        if (name.isEmpty() || name.startsWith(".")) {
+            name = "Claude_" + new SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(new Date());
+        }
+        String extension = MimeTypeMap.getSingleton().getExtensionFromMimeType(mimetype);
+        if (extension != null && !name.contains(".")) name += "." + extension;
+        return name;
+    }
+
+    @TargetApi(Build.VERSION_CODES.Q)
+    private String saveToMediaStore(byte[] bytes, String filename, String mimetype) throws IOException {
+        ContentResolver resolver = getContentResolver();
+        ContentValues values = new ContentValues();
+        values.put(MediaStore.Downloads.DISPLAY_NAME, filename);
+        values.put(MediaStore.Downloads.MIME_TYPE, mimetype.isEmpty() ? "application/octet-stream" : mimetype);
+        values.put(MediaStore.Downloads.IS_PENDING, 1);
+        Uri item = resolver.insert(MediaStore.Downloads.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY), values);
+        if (item == null) throw new IOException("MediaStore insert failed for " + filename);
+        try (OutputStream out = resolver.openOutputStream(item)) {
+            if (out == null) throw new IOException("Cannot open " + item);
+            out.write(bytes);
+        } catch (IOException e) {
+            resolver.delete(item, null, null);
+            throw e;
+        }
+        values.clear();
+        values.put(MediaStore.Downloads.IS_PENDING, 0);
+        resolver.update(item, values, null, null);
+        return filename;
+    }
+
+    private String saveToDownloadsDir(byte[] bytes, String filename, String mimetype) throws IOException {
+        File dir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS);
+        if (!dir.isDirectory() && !dir.mkdirs()) throw new IOException("Cannot create " + dir);
+        int dot = filename.lastIndexOf('.');
+        String base = dot > 0 ? filename.substring(0, dot) : filename;
+        String extension = dot > 0 ? filename.substring(dot) : "";
+        File file = new File(dir, filename);
+        for (int i = 1; file.exists(); i++) file = new File(dir, base + " (" + i + ")" + extension);  //do not overwrite
+        try (FileOutputStream out = new FileOutputStream(file)) {
+            out.write(bytes);
+        }
+        MediaScannerConnection.scanFile(context, new String[]{file.getAbsolutePath()},
+                mimetype.isEmpty() ? null : new String[]{mimetype}, null);
+        return file.getName();
+    }
+
+    @Override
+    protected void onActivityResult(int requestCode, int resultCode, Intent intent) {
+        super.onActivityResult(requestCode, resultCode, intent);
+        if (requestCode == FILE_CHOOSER_REQUEST_CODE) {
+            if (mUploadMessage == null) return;
+            //Handles a single file and a multi selection (ClipData)
+            Uri[] result = WebChromeClient.FileChooserParams.parseResult(resultCode, intent);
+            mUploadMessage.onReceiveValue(result);
+            mUploadMessage = null;
+        }
+    }
+
+    @Override
+    public void onCreateContextMenu(ContextMenu menu, View v, ContextMenu.ContextMenuInfo menuInfo) {
+        super.onCreateContextMenu(menu, v, menuInfo);
+        WebView.HitTestResult result = chatWebView.getHitTestResult();
+        String url = "";
+        if (result.getExtra() != null) {
+            if (result.getType() == IMAGE_TYPE) {
+                url = result.getExtra();
+                if (url.startsWith("blob:")) {
+                    downloadBlob(url, null, null);
+                    return;
+                }
+                Uri source = Uri.parse(url);
+                DownloadManager.Request request = new DownloadManager.Request(source);
+                request.addRequestHeader("Cookie", CookieManager.getInstance().getCookie(url));
+                request.addRequestHeader("Accept", "text/html, application/xhtml+xml, *" + "/" + "*");
+                request.addRequestHeader("Accept-Language", "en-US,en;q=0.9");
+                request.addRequestHeader("Referer", url);
+                request.setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED); //Notify client once download is completed!
+                String filename = URLUtil.guessFileName(url, null, "image/jpeg");
+                request.setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, filename);
+                Toast.makeText(this, getString(R.string.download) + "\n" + filename, Toast.LENGTH_SHORT).show();
+                DownloadManager dm = (DownloadManager) getSystemService(DOWNLOAD_SERVICE);
+                assert dm != null;
+                dm.enqueue(request);
+            }
+        }
+    }
+
+    public String modUserAgent() {
+        return WebSettings.getDefaultUserAgent(context)
+                .replace("; wv", "")
+                .replaceAll("Version/[\\d.]+\\s", "");
+    }
+
+    @Override
+    public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+        boolean granted = grantResults.length > 0 && grantResults[0] == PackageManager.PERMISSION_GRANTED;
+        if (requestCode == 123) {
+            if (pendingPermissionRequest != null) {  //answer the WebView request that was waiting for this
+                if (granted) pendingPermissionRequest.grant(pendingPermissionRequest.getResources());
+                else pendingPermissionRequest.deny();
+                pendingPermissionRequest = null;
+            }
+            if (!granted) {
+                Toast.makeText(context, R.string.mic_permission_denied, Toast.LENGTH_SHORT).show();
+            }
+        }
+        if (requestCode == STORAGE_PERMISSION_REQUEST_CODE) {
+            String[] download = pendingBlobDownload;
+            pendingBlobDownload = null;
+            if (granted && download != null) downloadBlob(download[0], download[1], download[2]);
+            else Toast.makeText(context, R.string.download_failed, Toast.LENGTH_SHORT).show();
+        }
+    }
+
+}

@@ -1,0 +1,65 @@
+name: Build APK
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+    inputs:
+      release:
+        description: Publish a GitHub release
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Read version
+        id: ver
+        run: |
+          g=app/build.gradle
+          name=$(sed -nE 's/^[[:space:]]*versionName[[:space:]]+"([^"]+)".*/\1/p' "$g" | head -n1)
+          [ -n "$name" ] || { echo "Could not read versionName"; exit 1; }
+          echo "name=$name" >> "$GITHUB_OUTPUT"
+          echo "apk=Claude-Lite-v$name.apk" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/setup-java@v4
+        with:
+          java-version: 17
+          distribution: temurin
+          cache: gradle
+
+      - name: Build debug APK
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleDebug --no-daemon
+
+      - name: Collect APK
+        env:
+          APK: ${{ steps.ver.outputs.apk }}
+        run: |
+          mkdir out
+          cp app/build/outputs/apk/debug/*.apk "out/$APK"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.ver.outputs.apk }}
+          path: out/${{ steps.ver.outputs.apk }}
+
+      - name: Publish release
+        if: github.event_name == 'workflow_dispatch' && inputs.release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VNAME: ${{ steps.ver.outputs.name }}
+          APK: ${{ steps.ver.outputs.apk }}
+        run: |
+          gh release delete "v$VNAME" --cleanup-tag --yes 2>/dev/null || true
+          gh release create "v$VNAME" "out/$APK" \
+            --title "Claude-Lite v$VNAME" \
+            --generate-notes \
+            --latest
