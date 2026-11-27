@@ -67,6 +67,8 @@
   var identOk = false;
   var wasLogin = false;
   var sentKey = '';
+  var slotEl = null;
+  var ticks = 0;
 
   function send(o) {
     try { bridge.postMessage(JSON.stringify(o)); } catch (e) {}
@@ -318,15 +320,25 @@
     }
   }
 
+  function placed(slot) {
+    var anchor = document.getElementById('ftl-blocker-hdr');
+    var after = anchor && anchor.parentNode === slot;
+    return pillHost.parentNode === slot && (!after || pillHost.previousSibling === anchor);
+  }
+
+  //Layout reads only happen when the button was lost or every few seconds, so the timer stays cheap
   function sync() {
     if (document.hidden || !pillHost) return;
+    ticks++;
     if (sheetHost && !sheetHost.isConnected && document.documentElement) document.documentElement.appendChild(sheetHost);
-    var slot = findSlot();
-    if (slot) {
-      seen = Date.now();
-      dock(slot);
-    } else if (Date.now() - seen > 6000) {
-      floating();
+    if (!(slotEl && slotEl.isConnected && placed(slotEl) && ticks % 10)) {
+      if (!slotEl || !slotEl.isConnected || ticks % 10 === 0) slotEl = findSlot();
+      if (slotEl) {
+        seen = Date.now();
+        dock(slotEl);
+      } else if (Date.now() - seen > 6000) {
+        floating();
+      }
     }
     updatePill();
     maybeDetect();

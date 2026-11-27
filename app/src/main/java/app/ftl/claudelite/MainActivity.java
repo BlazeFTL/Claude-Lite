@@ -107,7 +107,6 @@ public class MainActivity extends Activity {
     private static final String CHOOSER_JS_OBJECT = "claudeLiteChooser";
     private static final String ACCOUNT_JS_OBJECT = "claudeLiteAccounts";
     private static final String DEFAULT_PROFILE = "Default";
-    private static final int MAX_PHOTOS = 20;
     private String chooserHint = null;  //camera, photos or files, set by the Add sheet tiles for the next file chooser
     private long chooserHintAt = 0;
     private File cameraFile = null;
@@ -186,8 +185,12 @@ public class MainActivity extends Activity {
                 //The Add sheet tiles say which picker the user wants
                 String hint = takeChooserHint();
                 boolean multiple = fileChooserParams.getMode() == FileChooserParams.MODE_OPEN_MULTIPLE;
-                if ("camera".equals(hint) && launchCamera()) return true;
-                if ("photos".equals(hint) && launchPhotos(multiple)) return true;
+                chatWebView.evaluateJavascript("window.__clChooserAt=Date.now()", null);
+                //A tile, or a page input with the capture attribute, asks for the camera
+                boolean camera = "camera".equals(hint)
+                        || (fileChooserParams.isCaptureEnabled() && acceptsImages(fileChooserParams.getAcceptTypes()));
+                if (camera && launchCamera()) return true;
+                if ("photos".equals(hint) && launchChooser(photoIntent(multiple))) return true;
 
                 //createIntent() carries the accept types the page asked for
                 Intent intent = null;
@@ -595,7 +598,7 @@ public class MainActivity extends Activity {
         applySystemBars(status, nav);
         barSampling = false;
         if (now < barDeadline || status != targetStatus || nav != targetNav) {
-            barHandler.postDelayed(barSampler, 24);
+            barHandler.postDelayed(barSampler, 40);
         } else {
             barLoop = false;
         }
@@ -623,7 +626,7 @@ public class MainActivity extends Activity {
             return;
         }
         if (barSampling) {
-            barHandler.postDelayed(barSampler, 24);
+            barHandler.postDelayed(barSampler, 40);
             return;
         }
         if (barPixel == null) barPixel = android.graphics.Bitmap.createBitmap(1, 1, android.graphics.Bitmap.Config.ARGB_8888);
@@ -999,14 +1002,8 @@ public class MainActivity extends Activity {
         }
     }
 
-    private static Intent photoIntent(boolean multiple, boolean systemPicker) {
-        if (systemPicker) {
-            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return null;
-            Intent pick = new Intent(MediaStore.ACTION_PICK_IMAGES);
-            pick.setType("image/*");
-            if (multiple) pick.putExtra(MediaStore.EXTRA_PICK_IMAGES_MAX, Math.min(MAX_PHOTOS, MediaStore.getPickImagesMaxLimit()));
-            return pick;
-        }
+    //The Files app, showing images
+    private static Intent photoIntent(boolean multiple) {
         Intent get = new Intent(Intent.ACTION_GET_CONTENT);
         get.addCategory(Intent.CATEGORY_OPENABLE);
         get.setType("image/*");
@@ -1014,9 +1011,14 @@ public class MainActivity extends Activity {
         return get;
     }
 
-    private boolean launchPhotos(boolean multiple) {
-        Intent system = photoIntent(multiple, true);
-        return (system != null && launchChooser(system)) || launchChooser(photoIntent(multiple, false));
+    private static boolean acceptsImages(String[] types) {
+        if (types == null || types.length == 0) return true;
+        for (String type : types) {
+            String t = type == null ? "" : type.trim().toLowerCase(Locale.ROOT);
+            if (t.isEmpty() || t.equals("*/*") || t.startsWith("image/")
+                    || t.matches("\\.(jpe?g|png|webp|gif|heic|heif)")) return true;
+        }
+        return false;
     }
 
     //The photo goes to the app cache and is handed to the page as a content URI

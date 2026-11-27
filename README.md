@@ -10,12 +10,13 @@ Ported from [AcideFluorhydrique/geminiAssist](https://github.com/AcideFluorhydri
 ## Features
 
 - **Element blocker.** Shield icon left of the incognito icon in the page header. Tap elements to hide them. Rules are saved on the device.
+- **Instant header.** The sidebar toggle and the controls under the prompt box are shown at once, without Claude's boot fade (`[class*="boot-fade"]` override in `add_sheet.js`).
 - **System bars follow the page.** Status and navigation bars take the page colour, light or dark.
 - **Static file cache.** Scripts, fonts and images from `assets-proxy.anthropic.com` are kept on disk (up to 256 MB, 30 days). Analytics requests are dropped.
 - **Google sign-in.** WebView markers are removed from the user agent. The sign-in popup opens as a child window.
 - **Links.** Links to other sites open in your browser. Redirects stay in the app, so SSO keeps working.
 - **Files.** The picker honours the page's accept types and multi-select. **Upload or add files** opens the file picker directly, without the extra **Choose files or photos** step.
-- **Add sheet.** On narrow screens the + sheet gets bigger rows and **Camera**, **Photos** and **Files** tiles on top. Camera opens the camera app, Photos opens the system photo picker, Files opens the file picker.
+- **Add sheet.** On narrow screens the + sheet gets bigger rows and **Camera**, **Photos** and **Files** tiles on top. Camera opens the camera app, Photos opens the Files app showing images, Files opens the file picker. The tiles click the composer's hidden file input, so the Add files sheet is skipped. Without such an input they fall back to tapping **Choose files or photos** for you.
 - **Accounts.** An account button sits left of the page's incognito icon, beside the element blocker. It shows the signed in account name. Tap it to switch accounts, add one or remove one. Each account has its own WebView profile, so cookies, storage and cache stay separate. Needs Android System WebView 110 or newer.
 - **Downloads.** Artifact and image blobs are saved to Downloads.
 - **Voice.** Microphone permission is requested on first use.
