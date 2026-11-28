@@ -16,7 +16,7 @@
 
   var BOOT_CSS = '[class*="boot-fade"]{animation:none!important;transition:none!important;opacity:1!important;visibility:visible!important;pointer-events:auto!important}';
 
-  var CSS = [
+  var SHEET_CSS = [
     '.cl-tiles{display:none}',
     '@media (max-width:700px){',
     '[data-cl-hide]{display:none!important}',
@@ -260,7 +260,7 @@
   };
 
   //---- Add sheet: remove the empty space below the last row
-  var TIGHT = 10;
+  var TIGHT = 14;
 
   function sheetRoot(menu) {
     for (var p = menu; p && p !== document.body && p !== document.documentElement; p = p.parentElement) {
@@ -379,7 +379,7 @@
 
 
   //---- Add sheet, second pass: measure what is painted and slide the sheet down by the gap that is left
-  var CAN_SHIFT = !!(window.CSS && CSS.supports && CSS.supports('translate', '0 1px'));
+  var CAN_SHIFT = !!(window.CSS && typeof window.CSS.supports === 'function' && window.CSS.supports('translate', '0 1px'));
 
   //The lowest text, icon or input in the sheet
   function lowest(panel) {
@@ -607,7 +607,7 @@
   whenRoot(function () { addStyle('cl-boot-style', BOOT_CSS); });
 
   function start() {
-    addStyle('cl-add-style', CSS);
+    addStyle('cl-add-style', SHEET_CSS);
     try {
       new MutationObserver(function () {
         try { scan(); } catch (e) {}

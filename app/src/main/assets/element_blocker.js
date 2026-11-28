@@ -873,19 +873,122 @@
   }
 
   var HDR_HOST = 'all:initial;display:inline-flex;flex:none;align-items:center;justify-content:center;color:var(--cds-text-secondary,#6b7280);';
+  var SLOT_ID = 'dframe-header-actions-slot';
+  var NAV_BOX = 'ftl-nav-dock';
+  var NAV_SUB = 'ftl-nav-sub';
+  var BOX_IN = 'all:initial;display:flex;flex:0 1 128px;align-items:center;gap:4px;min-width:80px;margin-right:-12px;overflow:hidden;contain:inline-size;';  //contain: the page row shrinks the box instead of running past the screen
+  var BOX_SUB = 'all:initial;display:flex;flex:none;align-items:center;gap:4px;';
+  var FLOAT_MS = 2500;  //how long without any header before the button floats over the page
 
-  function findSlot() {
-    var l = document.querySelectorAll('[id="dframe-header-actions-slot"]');
-    for (var i = 0; i < l.length; i++) {
-      if (visible(l[i])) return l[i];
+  //A slot counts once it is drawn on screen, even at zero width: a new slot is empty until a button docks in it
+  function usable(e) {
+    if (!e || !e.isConnected) return false;
+    var r = null;
+    var rs = e.getClientRects();
+    if (rs.length) {
+      r = rs[0];
+    } else if (e.parentElement && getComputedStyle(e).display === 'contents') {
+      var pr = e.parentElement.getClientRects();
+      if (pr.length) r = pr[0];
     }
-    return null;
+    if (!r) return false;
+    if (r.right < 0 || r.left > window.innerWidth || r.bottom < 0 || r.top > window.innerHeight) return false;
+    return getComputedStyle(e).visibility !== 'hidden';
+  }
+
+  //Stays in the slot it is in while that slot is on screen, so two copies of the header never make it jump
+  function findSlot() {
+    var l = document.querySelectorAll('[id="' + SLOT_ID + '"]');
+    var cur = hdrHost ? hdrHost.parentNode : null;
+    var best = null;
+    var bestScore = 1e9;
+    for (var i = 0; i < l.length; i++) {
+      var s = l[i];
+      if (!usable(s)) continue;
+      if (s === cur) return s;
+      var r = s.getBoundingClientRect();
+      var score = r.top + (r.width > 0 ? 0 : 100000);
+      if (score < bestScore) {
+        bestScore = score;
+        best = s;
+      }
+    }
+    return best;
+  }
+
+  //Sign-in pages have no header slot: the nav row has Contact sales, Try Claude and the menu button instead
+  function navGroup() {
+    var nav = document.querySelector('[data-signin-nav] nav');
+    if (!nav) return null;
+    var t = nav.querySelector('[data-signin-mobile-toggle],[data-signin-try]');
+    var g = t && t.parentElement ? t.parentElement.parentElement : null;
+    return g && g !== nav && nav.contains(g) && usable(g) ? g : null;
   }
 
   function slotSize(slot) {
     var b = slot.querySelector('button');
     var h = b ? b.getBoundingClientRect().height : slot.getBoundingClientRect().height;
     return Math.max(28, Math.min(40, Math.round(h || 32)));
+  }
+
+  function num(v) {
+    return parseFloat(v) || 0;
+  }
+
+  //Space left in the sign-in nav row once the dock box is taken out of it
+  function navRoom(group, box) {
+    var row = group.parentElement;
+    var logo = group.previousElementSibling;
+    var own = box.parentNode === group ? box.getBoundingClientRect().width + num(getComputedStyle(group).columnGap) + num(box.style.marginRight) : 0;
+    var others = group.getBoundingClientRect().width - own;
+    var lead = logo ? logo.getBoundingClientRect().width + num(getComputedStyle(row).columnGap) : 0;
+    return row.clientWidth - lead - others;
+  }
+
+  function dropEmpty(id) {
+    var e = document.getElementById(id);
+    if (e && !e.firstChild) e.remove();
+  }
+
+  function tidyNav() {
+    dropEmpty(NAV_BOX);
+    dropEmpty(NAV_SUB);
+  }
+
+  //Both header buttons share one box. It sits in the nav row left of Contact sales when there is room, else in a second row under the nav.
+  function navDock(group, host) {
+    var row = group.parentElement;
+    var nav = group.closest('nav');
+    var box = document.getElementById(NAV_BOX);
+    if (!box || !box.isConnected) {
+      box = document.createElement('div');
+      box.id = NAV_BOX;
+    }
+    if (host.parentNode !== box) box.appendChild(host);
+    var room = navRoom(group, box);
+    var inline = box.parentNode === group ? room >= 92 : room >= 100;
+    var v = inline ? 'in' : 'sub';
+    if (inline) {
+      if (box.parentNode !== group || group.firstElementChild !== box) group.insertBefore(box, group.firstChild);
+      dropEmpty(NAV_SUB);
+    } else {
+      var sub = document.getElementById(NAV_SUB);
+      if (!sub || !sub.isConnected) {
+        sub = document.createElement('div');
+        sub.id = NAV_SUB;
+      }
+      if (sub.parentNode !== nav) nav.appendChild(sub);
+      var w = Math.round(row.getBoundingClientRect().width) + 'px';
+      if (sub.getAttribute('data-w') !== w) {
+        sub.setAttribute('data-w', w);
+        sub.style.cssText = 'all:initial;display:flex;justify-content:flex-end;box-sizing:border-box;margin:0 auto;padding:0 0 6px;width:' + w + ';';
+      }
+      if (box.parentNode !== sub) sub.appendChild(box);
+    }
+    if (box.getAttribute('data-v') !== v) {
+      box.setAttribute('data-v', v);
+      box.style.cssText = inline ? BOX_IN : BOX_SUB;
+    }
   }
 
   function dock(slot) {
@@ -895,6 +998,16 @@
       st.mode = 'dock';
       st.size = size;
       hdrHost.style.cssText = HDR_HOST + '--hs:' + size + 'px;';
+    }
+    tidyNav();
+  }
+
+  function dockNav(group) {
+    navDock(group, hdrHost);
+    if (st.mode !== 'nav') {
+      st.mode = 'nav';
+      st.size = 32;
+      hdrHost.style.cssText = HDR_HOST + '--hs:32px;order:2;';
     }
   }
 
@@ -907,20 +1020,40 @@
     }
   }
 
+  //Header slot first, then the sign-in nav. Returns false when the page has neither yet.
+  function place() {
+    var slot = findSlot();
+    if (slot) {
+      st.seen = Date.now();
+      dock(slot);
+      return true;
+    }
+    var g = navGroup();
+    if (g) {
+      st.seen = Date.now();
+      dockNav(g);
+      return true;
+    }
+    return false;
+  }
+
+  //Cheap check on every DOM change: is the button still where it was put
+  function inPlace() {
+    var p = hdrHost.parentNode;
+    if (!p || !p.isConnected) return false;
+    if (st.mode === 'dock') return p.id === SLOT_ID && p.firstElementChild === hdrHost;
+    if (st.mode === 'nav') return p.id === NAV_BOX && !!p.parentNode && (p.parentNode.id === NAV_SUB || p.parentNode.firstElementChild === p);
+    return false;
+  }
+
   //Docks in the same frame the page draws its header, so the button is there with the header and not up to a third of a second later
   var fastQueued = false;
   function fastDock() {
-    if (!hdrHost || fastQueued) return;
-    var p = hdrHost.parentNode;
-    if (st.mode === 'dock' && p && p.isConnected && p.id === 'dframe-header-actions-slot' && p.firstElementChild === hdrHost) return;
+    if (!hdrHost || fastQueued || inPlace()) return;
     fastQueued = true;
     requestAnimationFrame(function () {
       fastQueued = false;
-      var slot = findSlot();
-      if (slot) {
-        st.seen = Date.now();
-        dock(slot);
-      }
+      place();
     });
   }
 
@@ -939,13 +1072,7 @@
     else positionHl();
     placePanel();
 
-    var slot = findSlot();
-    if (slot) {
-      st.seen = Date.now();
-      dock(slot);
-    } else if (Date.now() - st.seen > 6000) {
-      floating();
-    }
+    if (!place() && Date.now() - st.seen > FLOAT_MS) floating();
   }
 
   function buildUi() {

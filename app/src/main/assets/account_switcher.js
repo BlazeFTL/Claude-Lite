@@ -5,7 +5,7 @@
   var bridge = window.claudeLiteAccounts;
   var NS = 'http://www.w3.org/2000/svg';
   var LOGIN = /^\/(login|logout|magic-link|sso-callback|oauth|onboarding|setup-)/i;
-  var HOME = /^\/(new\/?)?$/i;
+  var CHAT = /^\/(chat|share)\/[^/]/i;
   var state = { active: '', accounts: [], supported: true };
 
   var ICONS = {
@@ -49,7 +49,7 @@
     ':host{all:initial}',
     '*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}',
     'button{font:inherit;color:inherit;border:0;background:none;padding:0;margin:0;cursor:pointer;touch-action:manipulation}',
-    '.pill{display:flex;align-items:center;gap:6px;height:var(--hs,32px);max-width:132px;padding:0 10px 0 4px;border-radius:999px;background:rgba(128,128,128,.14);color:var(--cds-text-secondary,#6b7280);font:500 13px/1 var(--cds-font-sans,system-ui,-apple-system,Roboto,sans-serif)}',
+    '.pill{display:flex;align-items:center;gap:6px;height:var(--hs,32px);max-width:132px;min-width:0;padding:0 10px 0 4px;border-radius:999px;background:rgba(128,128,128,.14);color:var(--cds-text-secondary,#6b7280);font:500 13px/1 var(--cds-font-sans,system-ui,-apple-system,Roboto,sans-serif)}',
     '.pill:active{background:rgba(128,128,128,.28)}',
     '.av{width:24px;height:24px;flex:none;border-radius:50%;background:var(--cds-text-secondary,#6b7280);color:var(--cds-surface-1,#fff);display:flex;align-items:center;justify-content:center;font-size:12px;font-weight:600}',
     '.tx{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}'
@@ -68,7 +68,6 @@
   var identOk = false;
   var wasLogin = false;
   var sentKey = '';
-  var slotEl = null;
   var ticks = 0;
 
   function send(o) {
@@ -137,9 +136,9 @@
     return LOGIN.test(location.pathname);
   }
 
-  //The account button only belongs on the home screen (and the sign-in pages), not inside a chat
+  //The account button shows everywhere except inside a chat
   function showHere() {
-    return HOME.test(location.pathname) || onLogin();
+    return !CHAT.test(location.pathname);
   }
 
   function refreshVisibility() {
@@ -309,19 +308,127 @@
     detect();
   }
 
-  function findSlot() {
-    var l = document.querySelectorAll('[id="dframe-header-actions-slot"]');
-    for (var i = 0; i < l.length; i++) {
-      var r = l[i].getBoundingClientRect();
-      if (r.width > 0 && r.height > 0) return l[i];
+  var SLOT_ID = 'dframe-header-actions-slot';
+  var NAV_BOX = 'ftl-nav-dock';
+  var NAV_SUB = 'ftl-nav-sub';
+  var BOX_IN = 'all:initial;display:flex;flex:0 1 128px;align-items:center;gap:4px;min-width:80px;margin-right:-12px;overflow:hidden;contain:inline-size;';  //contain: the page row shrinks the box instead of running past the screen
+  var BOX_SUB = 'all:initial;display:flex;flex:none;align-items:center;gap:4px;';
+  var FLOAT_MS = 2500;  //how long without any header before the button floats over the page
+
+  //A slot counts once it is drawn on screen, even at zero width: a new slot is empty until a button docks in it
+  function usable(e) {
+    if (!e || !e.isConnected) return false;
+    var r = null;
+    var rs = e.getClientRects();
+    if (rs.length) {
+      r = rs[0];
+    } else if (e.parentElement && getComputedStyle(e).display === 'contents') {
+      var pr = e.parentElement.getClientRects();
+      if (pr.length) r = pr[0];
     }
-    return null;
+    if (!r) return false;
+    if (r.right < 0 || r.left > window.innerWidth || r.bottom < 0 || r.top > window.innerHeight) return false;
+    return getComputedStyle(e).visibility !== 'hidden';
+  }
+
+  //Goes where the element blocker button is, then stays where it is, then takes the topmost slot
+  function findSlot() {
+    var l = document.querySelectorAll('[id="' + SLOT_ID + '"]');
+    var a = document.getElementById('ftl-blocker-hdr');
+    var near = a && a.parentNode && a.parentNode.id === SLOT_ID ? a.parentNode : null;
+    var cur = pillHost ? pillHost.parentNode : null;
+    var hit = null;
+    var keep = null;
+    var best = null;
+    var bestScore = 1e9;
+    for (var i = 0; i < l.length; i++) {
+      var e = l[i];
+      if (!usable(e)) continue;
+      if (e === near) hit = e;
+      if (e === cur) keep = e;
+      var r = e.getBoundingClientRect();
+      var score = r.top + (r.width > 0 ? 0 : 100000);
+      if (score < bestScore) {
+        bestScore = score;
+        best = e;
+      }
+    }
+    return hit || keep || best;
+  }
+
+  //Sign-in pages have no header slot: the nav row has Contact sales, Try Claude and the menu button instead
+  function navGroup() {
+    var nav = document.querySelector('[data-signin-nav] nav');
+    if (!nav) return null;
+    var t = nav.querySelector('[data-signin-mobile-toggle],[data-signin-try]');
+    var g = t && t.parentElement ? t.parentElement.parentElement : null;
+    return g && g !== nav && nav.contains(g) && usable(g) ? g : null;
   }
 
   function slotSize(slot) {
     var b = slot.querySelector('button');
     var h = b ? b.getBoundingClientRect().height : slot.getBoundingClientRect().height;
     return Math.max(28, Math.min(40, Math.round(h || 32)));
+  }
+
+  function num(v) {
+    return parseFloat(v) || 0;
+  }
+
+  //Space left in the sign-in nav row once the dock box is taken out of it
+  function navRoom(group, box) {
+    var row = group.parentElement;
+    var logo = group.previousElementSibling;
+    var own = box.parentNode === group ? box.getBoundingClientRect().width + num(getComputedStyle(group).columnGap) + num(box.style.marginRight) : 0;
+    var others = group.getBoundingClientRect().width - own;
+    var lead = logo ? logo.getBoundingClientRect().width + num(getComputedStyle(row).columnGap) : 0;
+    return row.clientWidth - lead - others;
+  }
+
+  function dropEmpty(id) {
+    var e = document.getElementById(id);
+    if (e && !e.firstChild) e.remove();
+  }
+
+  function tidyNav() {
+    dropEmpty(NAV_BOX);
+    dropEmpty(NAV_SUB);
+  }
+
+  //Both header buttons share one box. It sits in the nav row left of Contact sales when there is room, else in a second row under the nav.
+  function navDock(group, host) {
+    var row = group.parentElement;
+    var nav = group.closest('nav');
+    var box = document.getElementById(NAV_BOX);
+    if (!box || !box.isConnected) {
+      box = document.createElement('div');
+      box.id = NAV_BOX;
+    }
+    if (host.parentNode !== box) box.appendChild(host);
+    var room = navRoom(group, box);
+    var inline = box.parentNode === group ? room >= 92 : room >= 100;
+    var v = inline ? 'in' : 'sub';
+    if (inline) {
+      if (box.parentNode !== group || group.firstElementChild !== box) group.insertBefore(box, group.firstChild);
+      dropEmpty(NAV_SUB);
+    } else {
+      var sub = document.getElementById(NAV_SUB);
+      if (!sub || !sub.isConnected) {
+        sub = document.createElement('div');
+        sub.id = NAV_SUB;
+      }
+      if (sub.parentNode !== nav) nav.appendChild(sub);
+      var w = Math.round(row.getBoundingClientRect().width) + 'px';
+      if (sub.getAttribute('data-w') !== w) {
+        sub.setAttribute('data-w', w);
+        sub.style.cssText = 'all:initial;display:flex;justify-content:flex-end;box-sizing:border-box;margin:0 auto;padding:0 0 6px;width:' + w + ';';
+      }
+      if (box.parentNode !== sub) sub.appendChild(box);
+    }
+    if (box.getAttribute('data-v') !== v) {
+      box.setAttribute('data-v', v);
+      box.style.cssText = inline ? BOX_IN : BOX_SUB;
+    }
   }
 
   function dock(slot) {
@@ -336,6 +443,17 @@
       size = s;
       pillHost.style.cssText = PILL_HOST + '--hs:' + s + 'px;';
     }
+    tidyNav();
+    refreshVisibility();
+  }
+
+  function dockNav(group) {
+    navDock(group, pillHost);
+    if (mode !== 'nav') {
+      mode = 'nav';
+      size = 32;
+      pillHost.style.cssText = PILL_HOST + '--hs:32px;flex:0 1 auto;min-width:0;order:1;';
+    }
     refreshVisibility();
   }
 
@@ -349,25 +467,52 @@
     refreshVisibility();
   }
 
-  function placed(slot) {
-    var anchor = document.getElementById('ftl-blocker-hdr');
-    var after = anchor && anchor.parentNode === slot;
-    return pillHost.parentNode === slot && (!after || pillHost.previousSibling === anchor);
+  //Header slot first, then the sign-in nav. Returns false when the page has neither yet.
+  function place() {
+    var slot = findSlot();
+    if (slot) {
+      seen = Date.now();
+      dock(slot);
+      return true;
+    }
+    var g = navGroup();
+    if (g) {
+      seen = Date.now();
+      dockNav(g);
+      return true;
+    }
+    return false;
   }
 
-  //Layout reads only happen when the button was lost or every few seconds, so the timer stays cheap
+  //Cheap check on every DOM change: is the button still where it was put
+  function inPlace() {
+    var p = pillHost.parentNode;
+    if (!p || !p.isConnected) return false;
+    if (mode === 'dock') {
+      var anchor = document.getElementById('ftl-blocker-hdr');
+      var after = anchor && anchor.parentNode === p;
+      return p.id === SLOT_ID && (!after || pillHost.previousSibling === anchor);
+    }
+    if (mode === 'nav') return p.id === NAV_BOX && !!p.parentNode && (p.parentNode.id === NAV_SUB || p.parentNode.firstElementChild === p);
+    return false;
+  }
+
+  //The slot or nav the button sits in is still on screen. Checked every tick, the full search only when it is not
+  function stillShown() {
+    var p = pillHost.parentNode;
+    if (mode === 'dock') return usable(p);
+    if (mode === 'nav') return usable(p.parentNode);
+    return false;
+  }
+
   function sync() {
     if (document.hidden || !pillHost) return;
     ticks++;
     if (sheetHost && !sheetHost.isConnected && document.documentElement) document.documentElement.appendChild(sheetHost);
-    if (!(slotEl && slotEl.isConnected && placed(slotEl) && ticks % 10)) {
-      if (!slotEl || !slotEl.isConnected || ticks % 10 === 0) slotEl = findSlot();
-      if (slotEl) {
-        seen = Date.now();
-        dock(slotEl);
-      } else if (Date.now() - seen > 6000) {
-        floating();
-      }
+    if (mode !== 'nav' && inPlace() && stillShown() && ticks % 10) {
+      seen = Date.now();
+    } else if (!place() && Date.now() - seen > FLOAT_MS) {
+      floating();
     }
     updatePill();
     refreshVisibility();
@@ -379,18 +524,11 @@
   function fastDock() {
     if (!pillHost) return;
     refreshVisibility();
-    if (fastQueued) return;
-    var p = pillHost.parentNode;
-    if (mode === 'dock' && p && p.isConnected && p.id === 'dframe-header-actions-slot' && placed(p)) return;
+    if (fastQueued || inPlace()) return;
     fastQueued = true;
     requestAnimationFrame(function () {
       fastQueued = false;
-      var s = findSlot();
-      if (s) {
-        slotEl = s;
-        seen = Date.now();
-        dock(s);
-      }
+      place();
     });
   }
 
