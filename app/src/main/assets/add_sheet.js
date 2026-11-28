@@ -157,6 +157,174 @@
     });
   }
 
+
+  //---- Back button: the app asks the page to close its own layers first
+  var hooks = window.__clBackHooks = window.__clBackHooks || [];
+  var sbAt = 0;
+  var layerEl = null;
+  var layerAt = 0;
+
+  function vis(e) {
+    if (!e || !e.isConnected) return false;
+    var r = e.getBoundingClientRect();
+    if (r.width < 2 || r.height < 2) return false;
+    if (r.right <= 2 || r.left >= window.innerWidth - 2 || r.bottom <= 2 || r.top >= window.innerHeight - 2) return false;
+    var cs = getComputedStyle(e);
+    return cs.visibility !== 'hidden' && cs.display !== 'none' && parseFloat(cs.opacity) > 0.05;
+  }
+
+  function hiddenTree(e) {
+    return !!(e.closest && e.closest('[inert],[aria-hidden="true"]'));
+  }
+
+  function editorLike(root) {
+    return !!root.querySelector('[data-testid="chat-input"],div.ProseMirror[contenteditable="true"]');
+  }
+
+  //The full width sidebar panel on narrow screens, or null while it is closed
+  function sidebarPanel() {
+    if (window.innerWidth > 800) return null;
+    var probes = document.querySelectorAll('a[href="/projects"],a[href="/recents"],a[href="/artifacts"],a[href="/new"],a[href^="/chat/"]');
+    for (var i = 0; i < probes.length; i++) {
+      var pr = probes[i];
+      if (!vis(pr) || hiddenTree(pr)) continue;
+      var best = null;
+      for (var p = pr; p && p !== document.body && p !== document.documentElement; p = p.parentElement) {
+        if (editorLike(p)) break;
+        var r = p.getBoundingClientRect();
+        if (r.width >= window.innerWidth * 0.6 && r.height >= window.innerHeight * 0.6) {
+          best = p;
+          break;
+        }
+      }
+      if (best && vis(best)) return best;
+    }
+    return null;
+  }
+
+  function closeSidebar(panel) {
+    var btns = panel.querySelectorAll('button,[role="button"]');
+    var pick = null;
+    var bestScore = 1e9;
+    for (var i = 0; i < btns.length; i++) {
+      var b = btns[i];
+      if (!vis(b)) continue;
+      var r = b.getBoundingClientRect();
+      if (r.top > 140 || r.left > 140) continue;
+      var label = (b.getAttribute('aria-label') || '') + ' ' + norm(b.textContent);
+      var score = r.top + r.left - (/close|collapse|hide|sidebar/i.test(label) ? 1000 : 0);
+      if (score < bestScore) {
+        bestScore = score;
+        pick = b;
+      }
+    }
+    if (!pick) {
+      var t = document.querySelector('button[aria-label*="sidebar" i]');
+      if (t && shown(t)) pick = t;
+    }
+    if (pick) press(pick);
+    else esc();
+  }
+
+  //A menu, popover or dialog of the page that is open right now, apart from the sidebar
+  function openLayer() {
+    var list = document.querySelectorAll('[role="menu"],[role="dialog"],[role="alertdialog"],[role="listbox"]');
+    for (var i = 0; i < list.length; i++) {
+      var e = list[i];
+      if (!vis(e) || hiddenTree(e)) continue;
+      if (e.querySelector('a[href="/projects"],a[href="/recents"]')) continue;
+      return e;
+    }
+    return null;
+  }
+
+  //Returns 1 when something was closed, 0 when the app should go back or exit
+  window.__clBack = function () {
+    for (var i = 0; i < hooks.length; i++) {
+      try { if (hooks[i]()) return 1; } catch (e) {}
+    }
+    var layer = openLayer();
+    if (layer && !(layer === layerEl && Date.now() - layerAt < 1500)) {  //a layer that ignores Escape must not trap the button
+      layerEl = layer;
+      layerAt = Date.now();
+      esc();
+      return 1;
+    }
+    var panel = sidebarPanel();
+    if (panel && Date.now() - sbAt > 700) {  //a second press right after means the sidebar did not close, so leave
+      sbAt = Date.now();
+      closeSidebar(panel);
+      return 1;
+    }
+    return 0;
+  };
+
+  //---- Add sheet: remove the empty space below the last row
+  var TIGHT = 10;
+
+  function sheetRoot(menu) {
+    for (var p = menu; p && p !== document.body && p !== document.documentElement; p = p.parentElement) {
+      if (getComputedStyle(p).position === 'fixed') return p;
+    }
+    return null;
+  }
+
+  function isSpacer(e) {
+    return !e.hasAttribute('data-cl-tiles') && !norm(e.textContent) && !e.querySelector('button,a,input,svg,img,[role]');
+  }
+
+  function lastRow(menu) {
+    var items = menu.querySelectorAll('[role^="menuitem"]');
+    for (var i = items.length - 1; i >= 0; i--) {
+      if (shown(items[i])) return items[i];
+    }
+    return null;
+  }
+
+  function trimSheet(menu, second) {
+    if (window.innerWidth > 700 || !menu.isConnected) return;
+    var last = lastRow(menu);
+    var root = sheetRoot(menu);
+    if (!last || !root) return;
+    if (parseFloat(getComputedStyle(root).bottom) > 2) return;  //not a bottom sheet
+    var excess = Math.floor(root.getBoundingClientRect().bottom - last.getBoundingClientRect().bottom - TIGHT);
+    if (excess < 6) return;
+    var node = last;
+    while (node && excess > 0) {
+      for (var s = node.nextElementSibling; s && excess > 0; s = s.nextElementSibling) {
+        if (!isSpacer(s)) continue;
+        excess -= s.getBoundingClientRect().height;
+        s.style.setProperty('display', 'none', 'important');
+      }
+      var cs = getComputedStyle(node);
+      var mb = parseFloat(cs.marginBottom) || 0;
+      if (mb > 0 && excess > 0) {
+        var cm = Math.min(mb, excess);
+        node.style.setProperty('margin-bottom', (mb - cm) + 'px', 'important');
+        excess -= cm;
+      }
+      var pb = node === last ? 0 : parseFloat(cs.paddingBottom) || 0;
+      if (pb > 0 && excess > 0) {
+        var cp = Math.min(pb, excess);
+        node.style.setProperty('padding-bottom', (pb - cp) + 'px', 'important');
+        excess -= cp;
+      }
+      if (node === root) break;
+      node = node.parentElement;
+    }
+    if (!second) return;
+    //Still too tall after the padding is gone: the sheet has a fixed height, let it follow its content
+    var left = root.getBoundingClientRect().bottom - last.getBoundingClientRect().bottom - TIGHT;
+    if (left < 12) return;
+    for (var q = menu; q; q = q.parentElement) {
+      if (q !== last) {
+        q.style.setProperty('min-height', '0', 'important');
+        q.style.setProperty('height', 'auto', 'important');
+      }
+      if (q === root) break;
+    }
+  }
+
   function arm() {
     armedAt = Date.now();
     armedUntil = armedAt + ARM_MS;
@@ -248,6 +416,14 @@
     if (!document.querySelector('[data-cl-menu]')) return;
     var items = document.querySelectorAll('[data-cl-menu] [role^="menuitem"]:not([data-cl-item])');
     for (var j = 0; j < items.length; j++) items[j].setAttribute('data-cl-item', '');
+    var fresh = document.querySelectorAll('[data-cl-menu]:not([data-cl-trim])');
+    for (var k = 0; k < fresh.length; k++) {
+      var m = fresh[k];
+      if (!lastRow(m)) continue;
+      m.setAttribute('data-cl-trim', '');
+      try { trimSheet(m, false); } catch (e) {}
+      setTimeout(function (mm) { try { trimSheet(mm, true); } catch (e) {} }, 380, m);
+    }
   }
 
   //Fallback when there is no hidden input: tap Choose files or photos on the sheet

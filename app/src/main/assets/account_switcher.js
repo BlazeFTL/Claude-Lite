@@ -344,6 +344,24 @@
     maybeDetect();
   }
 
+  //Docks in the same frame the page draws its header, so the button is there with the header and not up to half a second later
+  var fastQueued = false;
+  function fastDock() {
+    if (!pillHost || fastQueued) return;
+    var p = pillHost.parentNode;
+    if (mode === 'dock' && p && p.isConnected && p.id === 'dframe-header-actions-slot' && placed(p)) return;
+    fastQueued = true;
+    requestAnimationFrame(function () {
+      fastQueued = false;
+      var s = findSlot();
+      if (s) {
+        slotEl = s;
+        seen = Date.now();
+        dock(s);
+      }
+    });
+  }
+
   function build() {
     pillHost = document.createElement('div');
     pillHost.id = 'ftl-accounts-hdr';
@@ -405,6 +423,12 @@
     });
     renderList();
     send({ t: 'list' });
+    (window.__clBackHooks = window.__clBackHooks || []).push(function () {
+      if (!sheet.classList.contains('on')) return false;
+      closeSheet();
+      return true;
+    });
+    try { new MutationObserver(fastDock).observe(document.documentElement, { childList: true, subtree: true }); } catch (e) {}
     setInterval(sync, 500);
     sync();
   }

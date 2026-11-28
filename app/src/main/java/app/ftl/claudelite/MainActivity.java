@@ -106,6 +106,10 @@ public class MainActivity extends Activity {
     private final static int CAMERA_REQUEST_CODE = 2;
     private static final String CHOOSER_JS_OBJECT = "claudeLiteChooser";
     private static final String ACCOUNT_JS_OBJECT = "claudeLiteAccounts";
+    private static final String READY_JS_OBJECT = "claudeLiteReady";
+    private static final long COVER_MAX_MS = 5000;  //never keep the page hidden longer than this
+    private View bootCover = null;
+    private final Runnable coverTimeout = this::hideCover;
     private static final String DEFAULT_PROFILE = "Default";
     private String chooserHint = null;  //camera, photos or files, set by the Add sheet tiles for the next file chooser
     private long chooserHintAt = 0;
@@ -277,6 +281,7 @@ public class MainActivity extends Activity {
             @Override
             public void onReceivedError(WebView view, WebResourceRequest request, WebResourceError error) {
                 if (request != null && request.isForMainFrame()) {
+                    hideCover();
                     Log.w(TAG, "[onReceivedError] " + error.getErrorCode() + ": " + error.getDescription() + " @ " + request.getUrl());
                 }
             }
@@ -359,6 +364,19 @@ public class MainActivity extends Activity {
                     Collections.singleton(ORIGIN));
         }
 
+        //Hides the page behind a cover until Claude has drawn its header and prompt box, so the app opens complete
+        boolean coverable = false;
+        if (WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER)
+                && WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
+            WebViewCompat.addWebMessageListener(chatWebView, READY_JS_OBJECT, Collections.singleton(ORIGIN),
+                    (view, message, sourceOrigin, isMainFrame, replyProxy) -> {
+                        if (isMainFrame) hideCover();
+                    });
+            WebViewCompat.addDocumentStartJavaScript(chatWebView, readAsset("ready_signal.js"),
+                    Collections.singleton(ORIGIN));
+            coverable = true;
+        }
+
         //Set more options
         chatWebSettings = chatWebView.getSettings();
         //Enable some WebView features
@@ -383,7 +401,40 @@ public class MainActivity extends Activity {
         Uri start = viewTarget(getIntent());
         if (start != null) urlToLoad = start.toString();
         focusPromptPending = isAssistIntent(getIntent());
+        if (coverable && coversPage(Uri.parse(urlToLoad))) showCover();
         chatWebView.loadUrl(urlToLoad);
+    }
+
+    //Only the new chat and chat pages wait for the header and prompt box
+    private static boolean coversPage(Uri uri) {
+        String path = uri.getPath();
+        return path == null || path.isEmpty() || path.equals("/") || path.startsWith("/new") || path.startsWith("/chat/");
+    }
+
+    private void showCover() {
+        android.view.ViewGroup root = findViewById(R.id.root);
+        android.widget.FrameLayout cover = new android.widget.FrameLayout(this);
+        cover.setBackgroundColor(pageColor);
+        cover.setClickable(true);  //taps must not reach the page underneath
+        android.widget.ImageView logo = new android.widget.ImageView(this);
+        logo.setImageResource(R.drawable.ic_launcher_foreground);
+        int size = Math.round(getResources().getDisplayMetrics().density * 112);
+        cover.addView(logo, new android.widget.FrameLayout.LayoutParams(size, size, android.view.Gravity.CENTER));
+        root.addView(cover, new android.widget.FrameLayout.LayoutParams(
+                android.view.ViewGroup.LayoutParams.MATCH_PARENT, android.view.ViewGroup.LayoutParams.MATCH_PARENT));
+        bootCover = cover;
+        barHandler.postDelayed(coverTimeout, COVER_MAX_MS);
+    }
+
+    private void hideCover() {
+        if (bootCover == null) return;
+        final View cover = bootCover;
+        bootCover = null;
+        barHandler.removeCallbacks(coverTimeout);
+        cover.animate().alpha(0f).setDuration(140).withEndAction(() -> {
+            android.view.ViewParent parent = cover.getParent();
+            if (parent instanceof android.view.ViewGroup) ((android.view.ViewGroup) parent).removeView(cover);
+        }).start();
     }
 
     @Override
@@ -763,26 +814,42 @@ public class MainActivity extends Activity {
     }
 
     @Override
-    public boolean onKeyDown(int keyCode, KeyEvent event) {
-        //Credit (CC BY-SA 3.0): https://stackoverflow.com/a/6077173
-        if (event.getAction() == KeyEvent.ACTION_DOWN) {
-            switch (keyCode) {
-                case KeyEvent.KEYCODE_BACK:
-                    if (popupView != null) {
-                        if (popupView.canGoBack()) popupView.goBack();
-                        else closePopup();
-                        return true;
-                    }
-                    String current = chatWebView.getUrl();
-                    if (chatWebView.canGoBack() && current != null && !current.equals("about:blank")) {
-                        chatWebView.goBack();
-                    } else {
-                        finish();
-                    }
-                    return true;
-            }
+    @SuppressWarnings("deprecation")
+    public void onBackPressed() {
+        if (popupView != null) {
+            if (popupView.canGoBack()) popupView.goBack();
+            else closePopup();
+            return;
         }
-        return super.onKeyDown(keyCode, event);
+        if (chatWebView == null) {
+            finish();
+            return;
+        }
+        //The page closes its own layers first: sheets, menus, the sidebar. Otherwise go back or leave.
+        final boolean[] answered = {false};
+        chatWebView.evaluateJavascript("(function(){try{return window.__clBack?window.__clBack():0}catch(e){return 0}})()", value -> {
+            if (answered[0]) return;
+            answered[0] = true;
+            if (!"1".equals(value)) goBackOrExit();
+        });
+        barHandler.postDelayed(() -> {  //a page that does not answer must not trap the button
+            if (answered[0]) return;
+            answered[0] = true;
+            goBackOrExit();
+        }, 350);
+    }
+
+    private void goBackOrExit() {
+        if (chatWebView == null) {
+            finish();
+            return;
+        }
+        String current = chatWebView.getUrl();
+        if (chatWebView.canGoBack() && current != null && !current.equals("about:blank")) {
+            chatWebView.goBack();
+        } else {
+            finish();
+        }
     }
 
     private String readAsset(String name) {
