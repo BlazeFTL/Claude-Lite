@@ -377,6 +377,82 @@
     if (panel && short > 1) panel.style.setProperty('padding-bottom', Math.ceil(short) + 'px', 'important');
   }
 
+
+  //---- Add sheet, second pass: measure what is painted and slide the sheet down by the gap that is left
+  var CAN_SHIFT = !!(window.CSS && CSS.supports && CSS.supports('translate', '0 1px'));
+
+  //The lowest text, icon or input in the sheet
+  function lowest(panel) {
+    var max = -1e9;
+    var all = panel.getElementsByTagName('*');
+    for (var i = 0; i < all.length; i++) {
+      var e = all[i];
+      if (e.ownerSVGElement) continue;
+      var tag = e.tagName.toLowerCase();
+      if (!(tag === 'svg' || tag === 'img' || tag === 'input' || (!e.children.length && norm(e.textContent)))) continue;
+      var r = e.getBoundingClientRect();
+      if (r.width < 6 || r.height < 6) continue;
+      if (r.bottom > max) max = r.bottom;
+    }
+    return max;
+  }
+
+  //The sheet: the outermost ancestor of the menu that is not the full screen layer
+  function sheetPanel(menu) {
+    var best = null;
+    for (var p = menu; p && p !== document.body && p !== document.documentElement; p = p.parentElement) {
+      var r = p.getBoundingClientRect();
+      if (r.height > window.innerHeight * 0.92) {
+        if (best) break;
+        continue;
+      }
+      if (r.height > 0 && r.width >= window.innerWidth * 0.8) best = p;
+    }
+    if (best) return best;
+    var root = sheetRoot(menu);
+    return root && root.getBoundingClientRect().height <= window.innerHeight * 0.92 ? root : null;
+  }
+
+  function settle(menu) {
+    if (!CAN_SHIFT || window.innerWidth > 700 || menu.__clRun || !shown(menu)) return;
+    menu.__clRun = true;
+    var frames = 0;
+    var still = 0;
+    var prev = -1e9;
+    (function step() {
+      if (!menu.isConnected || ++frames > 240) {
+        menu.__clRun = false;
+        return;
+      }
+      try {
+        var panel = sheetPanel(menu);
+        if (panel) {
+          var pr = panel.getBoundingClientRect();
+          var low = lowest(panel);
+          var off = panel.__clOff || 0;
+          var next = off;
+          still = Math.abs(pr.top - prev) < 0.5 ? still + 1 : 0;
+          prev = pr.top;
+          if (low > -1e8) {
+            if (still >= 2) {
+              //At rest: what is left between the last content and the screen edge
+              next = off + (window.innerHeight - low - TIGHT);
+            } else if (pr.bottom >= window.innerHeight - 3 && pr.bottom <= window.innerHeight + pr.height * 0.6) {
+              //Still sliding in: the space under the content inside the sheet does not change, so start at the final value
+              next = pr.bottom - low - TIGHT;
+            }
+          }
+          next = Math.max(0, Math.min(next, window.innerHeight * 0.5));
+          if (Math.abs(next - off) > 1) {
+            panel.__clOff = next;
+            panel.style.setProperty('translate', '0px ' + next + 'px', 'important');
+          }
+        }
+      } catch (e) {}
+      requestAnimationFrame(step);
+    })();
+  }
+
   function arm() {
     armedAt = Date.now();
     armedUntil = armedAt + ARM_MS;
@@ -478,6 +554,8 @@
         setTimeout(function (mm) { try { trimSheet(mm); } catch (e) {} }, ms, m);
       });
     }
+    var live = document.querySelectorAll('[data-cl-menu]');
+    for (var q = 0; q < live.length; q++) settle(live[q]);
   }
 
   //Fallback when there is no hidden input: tap Choose files or photos on the sheet

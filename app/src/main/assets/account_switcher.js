@@ -5,6 +5,7 @@
   var bridge = window.claudeLiteAccounts;
   var NS = 'http://www.w3.org/2000/svg';
   var LOGIN = /^\/(login|logout|magic-link|sso-callback|oauth|onboarding|setup-)/i;
+  var HOME = /^\/(new\/?)?$/i;
   var state = { active: '', accounts: [], supported: true };
 
   var ICONS = {
@@ -134,6 +135,32 @@
 
   function onLogin() {
     return LOGIN.test(location.pathname);
+  }
+
+  //The account button only belongs on the home screen (and the sign-in pages), not inside a chat
+  function showHere() {
+    return HOME.test(location.pathname) || onLogin();
+  }
+
+  function refreshVisibility() {
+    if (!pillHost) return;
+    var off = pillHost.style.getPropertyPriority('display') === 'important';
+    var hide = !showHere();
+    if (hide && !off) pillHost.style.setProperty('display', 'none', 'important');
+    else if (!hide && off) pillHost.style.setProperty('display', 'inline-flex');
+  }
+
+  function watchRoute() {
+    ['pushState', 'replaceState'].forEach(function (name) {
+      var orig = history[name];
+      if (typeof orig !== 'function') return;
+      history[name] = function () {
+        var r = orig.apply(this, arguments);
+        refreshVisibility();
+        return r;
+      };
+    });
+    window.addEventListener('popstate', refreshVisibility);
   }
 
   function pillText() {
@@ -309,6 +336,7 @@
       size = s;
       pillHost.style.cssText = PILL_HOST + '--hs:' + s + 'px;';
     }
+    refreshVisibility();
   }
 
   function floating() {
@@ -318,6 +346,7 @@
       size = 0;
       pillHost.style.cssText = PILL_HOST + 'position:fixed;top:8px;right:56px;z-index:2147483646;--hs:40px;';
     }
+    refreshVisibility();
   }
 
   function placed(slot) {
@@ -341,13 +370,16 @@
       }
     }
     updatePill();
+    refreshVisibility();
     maybeDetect();
   }
 
   //Docks in the same frame the page draws its header, so the button is there with the header and not up to half a second later
   var fastQueued = false;
   function fastDock() {
-    if (!pillHost || fastQueued) return;
+    if (!pillHost) return;
+    refreshVisibility();
+    if (fastQueued) return;
     var p = pillHost.parentNode;
     if (mode === 'dock' && p && p.isConnected && p.id === 'dframe-header-actions-slot' && placed(p)) return;
     fastQueued = true;
@@ -433,6 +465,7 @@
     sync();
   }
 
+  watchRoute();
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', build);
   else build();
 })();

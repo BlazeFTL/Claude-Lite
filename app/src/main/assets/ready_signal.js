@@ -5,6 +5,7 @@
   var SLOT = 'dframe-header-actions-slot';
   var LOGIN = /^\/(login|logout|magic-link|sso-callback|oauth|onboarding|setup-)/i;
   var COMPOSER = /^\/($|new|chat\/|project\/)/i;
+  var shell = false;
   var sent = false;
   var armed = false;
   var queued = false;
@@ -35,6 +36,16 @@
     return false;
   }
 
+  //The page ships a static prompt box and greeting before it has started, so it can be shown and used early
+  function staticShown() {
+    return shown(document.getElementById('static-composer-input'));
+  }
+
+  function shellReady() {
+    if (!COMPOSER.test(location.pathname)) return slotShown();
+    return staticShown() || slotShown();
+  }
+
   function ready() {
     if (LOGIN.test(location.pathname)) return true;
     if (!slotShown()) return false;
@@ -48,8 +59,15 @@
     try { window.claudeLiteReady.postMessage('1'); } catch (e) {}
   }
 
+  function sendShell() {
+    if (shell || sent) return;
+    shell = true;
+    try { window.claudeLiteReady.postMessage('2'); } catch (e) {}
+  }
+
   function check() {
     queued = false;
+    if (!shell && !sent && shellReady()) sendShell();
     if (sent || armed || !ready()) return;
     armed = true;
     //Let the header buttons dock and the frame paint, then reveal

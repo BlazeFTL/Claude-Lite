@@ -26,6 +26,8 @@ import android.content.ContentValues;
 import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageManager;
+import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
 import android.graphics.Rect;
 
 import android.media.MediaScannerConnection;
@@ -37,6 +39,7 @@ import android.util.Base64;
 import android.util.Log;
 import android.view.ContextMenu;
 import android.view.KeyEvent;
+import android.view.MotionEvent;
 import android.view.View;
 import android.view.Window;
 import android.view.WindowManager;
@@ -116,9 +119,13 @@ public class MainActivity extends Activity {
     private static final String AWAKE_JS_OBJECT = "claudeLiteAwake";
     private static final long AWAKE_MAX_MS = 150000;  //the page refreshes this while a reply streams, so a lost page cannot hold the screen on
     private final Runnable awakeExpire = () -> setKeepAwake(false);
-    private static final long COVER_MAX_MS = 5000;  //never keep the page hidden longer than this
+    private static final long COVER_MAX_MS = 3500;  //never keep the page hidden longer than this
+    private static final long SHELL_HOLD_MS = 600;  //logo cover only: how long to wait for the header once the prompt box is drawn
     private View bootCover = null;
+    private boolean coverSnapshot = false;  //the cover shows the last home screen, not the logo
+    private boolean snapTaken = false;
     private final Runnable coverTimeout = this::hideCover;
+    private final Runnable shellReveal = this::hideCover;
     private static final String DEFAULT_PROFILE = "Default";
     private String chooserHint = null;  //camera, photos or files, set by the Add sheet tiles for the next file chooser
     private long chooserHintAt = 0;
@@ -388,7 +395,9 @@ public class MainActivity extends Activity {
                 && WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
             WebViewCompat.addWebMessageListener(chatWebView, READY_JS_OBJECT, Collections.singleton(ORIGIN),
                     (view, message, sourceOrigin, isMainFrame, replyProxy) -> {
-                        if (isMainFrame) hideCover();
+                        if (!isMainFrame) return;
+                        if ("2".equals(message.getData())) onShellReady();  //prompt box drawn, header may still be coming
+                        else onPageReady();
                     });
             WebViewCompat.addDocumentStartJavaScript(chatWebView, readAsset("ready_signal.js"),
                     Collections.singleton(ORIGIN));
@@ -504,10 +513,21 @@ public class MainActivity extends Activity {
         android.widget.FrameLayout cover = new android.widget.FrameLayout(this);
         cover.setBackgroundColor(pageColor);
         cover.setClickable(true);  //taps must not reach the page underneath
-        android.widget.ImageView logo = new android.widget.ImageView(this);
-        logo.setImageResource(R.drawable.ic_launcher_foreground);
-        int size = Math.round(getResources().getDisplayMetrics().density * 112);
-        cover.addView(logo, new android.widget.FrameLayout.LayoutParams(size, size, android.view.Gravity.CENTER));
+        Bitmap shot = isHome(Uri.parse(urlToLoad)) ? homeSnapshot() : null;
+        if (shot != null) {
+            //The last home screen, so the app opens on what the page is about to show
+            android.widget.ImageView view = new android.widget.ImageView(this);
+            view.setScaleType(android.widget.ImageView.ScaleType.FIT_XY);
+            view.setImageBitmap(shot);
+            cover.addView(view, new android.widget.FrameLayout.LayoutParams(
+                    android.view.ViewGroup.LayoutParams.MATCH_PARENT, android.view.ViewGroup.LayoutParams.MATCH_PARENT));
+            coverSnapshot = true;
+        } else {
+            android.widget.ImageView logo = new android.widget.ImageView(this);
+            logo.setImageResource(R.drawable.ic_launcher_foreground);
+            int size = Math.round(getResources().getDisplayMetrics().density * 112);
+            cover.addView(logo, new android.widget.FrameLayout.LayoutParams(size, size, android.view.Gravity.CENTER));
+        }
         root.addView(cover, new android.widget.FrameLayout.LayoutParams(
                 android.view.ViewGroup.LayoutParams.MATCH_PARENT, android.view.ViewGroup.LayoutParams.MATCH_PARENT));
         bootCover = cover;
@@ -519,10 +539,131 @@ public class MainActivity extends Activity {
         final View cover = bootCover;
         bootCover = null;
         barHandler.removeCallbacks(coverTimeout);
+        barHandler.removeCallbacks(shellReveal);
         cover.animate().alpha(0f).setDuration(140).withEndAction(() -> {
             android.view.ViewParent parent = cover.getParent();
             if (parent instanceof android.view.ViewGroup) ((android.view.ViewGroup) parent).removeView(cover);
         }).start();
+    }
+
+    //Claude draws its prompt box before the rest of the page has started
+    private void onShellReady() {
+        if (bootCover == null) return;
+        if (coverSnapshot) {
+            //The picture looks like the page, so keep it until the header is there, but let a tap through to the prompt box
+            bootCover.setClickable(false);
+            bootCover.setOnTouchListener((v, e) -> {
+                if (e.getActionMasked() == MotionEvent.ACTION_DOWN) hideCover();
+                return false;
+            });
+        } else {
+            barHandler.postDelayed(shellReveal, SHELL_HOLD_MS);
+        }
+    }
+
+    private void onPageReady() {
+        hideCover();
+        if (!snapTaken) {
+            snapTaken = true;
+            barHandler.postDelayed(this::captureHome, 900);
+        }
+    }
+
+    private static boolean isHome(Uri uri) {
+        String path = uri.getPath();
+        return path == null || path.isEmpty() || path.equals("/") || path.equals("/new") || path.equals("/new/");
+    }
+
+    //One picture per account and light or dark page
+    private File snapshotFile(int color) {
+        return new File(getCacheDir(), "home_" + activeId + (isLight(color) ? "_l" : "_d") + ".jpg");
+    }
+
+    private Bitmap homeSnapshot() {
+        try {
+            File f = snapshotFile(pageColor);
+            if (!f.isFile() || System.currentTimeMillis() - f.lastModified() > 30L * 24 * 3600 * 1000) return null;
+            Bitmap b = BitmapFactory.decodeFile(f.getAbsolutePath());
+            if (b == null) return null;
+            android.util.DisplayMetrics dm = getResources().getDisplayMetrics();
+            boolean sameShape = Math.abs(b.getWidth() - dm.widthPixels) <= 2
+                    && (b.getHeight() > b.getWidth()) == (dm.heightPixels > dm.widthPixels);
+            return sameShape ? b : null;
+        } catch (RuntimeException | OutOfMemoryError e) {
+            Log.w(TAG, "[homeSnapshot] failed", e);
+            return null;
+        }
+    }
+
+    private boolean keyboardShown() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            android.view.WindowInsets in = getWindow().getDecorView().getRootWindowInsets();
+            return in != null && in.isVisible(android.view.WindowInsets.Type.ime());
+        }
+        return false;
+    }
+
+    //Right after the home screen is ready and still empty: keep a picture of it for the next launch
+    private void captureHome() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O || chatWebView == null || !chatWebView.isShown()
+                || popupView != null || bootCover != null || keyboardShown() || chatWebView.getProgress() < 100) return;
+        String url = chatWebView.getUrl();
+        if (url == null || !isHome(Uri.parse(url))) return;
+        int w = chatWebView.getWidth();
+        int h = chatWebView.getHeight();
+        if (w < 16 || h < 16) return;
+        int[] loc = new int[2];
+        chatWebView.getLocationInWindow(loc);
+        final Bitmap bmp;
+        try {
+            bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
+        } catch (OutOfMemoryError e) {
+            return;
+        }
+        final File out = snapshotFile(pageColor);
+        try {
+            android.view.PixelCopy.request(getWindow(), new Rect(loc[0], loc[1], loc[0] + w, loc[1] + h), bmp,
+                    result -> {
+                        if (result == android.view.PixelCopy.SUCCESS && hasContent(bmp)) saveSnapshot(bmp, out);
+                        else bmp.recycle();
+                    }, barHandler);
+        } catch (IllegalArgumentException e) {
+            bmp.recycle();
+        }
+    }
+
+    //A blank or half drawn page must not become the launch picture
+    private static boolean hasContent(Bitmap b) {
+        Bitmap s = Bitmap.createScaledBitmap(b, 54, 108, true);
+        try {
+            int first = s.getPixel(0, 0);
+            for (int y = 0; y < s.getHeight(); y++) {
+                for (int x = 0; x < s.getWidth(); x++) {
+                    if (differs(first, s.getPixel(x, y))) return true;
+                }
+            }
+            return false;
+        } finally {
+            if (s != b) s.recycle();
+        }
+    }
+
+    private void saveSnapshot(final Bitmap bmp, final File out) {
+        new Thread(() -> {
+            File tmp = new File(out.getPath() + ".tmp");
+            try (OutputStream os = new FileOutputStream(tmp)) {
+                if (!bmp.compress(Bitmap.CompressFormat.JPEG, 85, os)) throw new IOException("compress failed");
+            } catch (IOException e) {
+                Log.w(TAG, "[saveSnapshot] failed", e);
+                //noinspection ResultOfMethodCallIgnored
+                tmp.delete();
+                return;
+            } finally {
+                bmp.recycle();
+            }
+            //noinspection ResultOfMethodCallIgnored
+            tmp.renameTo(out);
+        }, "home-snapshot").start();
     }
 
     @Override
