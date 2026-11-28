@@ -281,48 +281,100 @@
     return null;
   }
 
-  function trimSheet(menu, second) {
+  function bottomOf(e) {
+    return e.getBoundingClientRect().bottom;
+  }
+
+  //Empty space between the last row and the bottom of the screen, beyond the margin that stays
+  function emptyBelow(last) {
+    return window.innerHeight - bottomOf(last) - TIGHT;
+  }
+
+  function hide(e) {
+    e.style.setProperty('display', 'none', 'important');
+  }
+
+  //Removes what sits under `child` inside `node`: empty siblings, margin, padding, stretched height
+  function shrinkBelow(node, child, last) {
+    var own = bottomOf(node) - bottomOf(child);
+    if (own < 2) return;
+    for (var s = child.nextElementSibling; s; s = s.nextElementSibling) {
+      if (isSpacer(s)) hide(s);
+    }
+    own = bottomOf(node) - bottomOf(child);
+    if (own < 2) return;
+    var cs = getComputedStyle(child);
+    var mb = parseFloat(cs.marginBottom) || 0;
+    if (mb > 0) child.style.setProperty('margin-bottom', '0px', 'important');
+    own = bottomOf(node) - bottomOf(child);
+    if (own < 2) return;
+    var ns = getComputedStyle(node);
+    var pb = parseFloat(ns.paddingBottom) || 0;
+    if (pb > 0) node.style.setProperty('padding-bottom', '0px', 'important');
+    own = bottomOf(node) - bottomOf(child);
+    if (own < 2 || node === last) return;
+    //Still taller than its content: a fixed or stretched height
+    node.style.setProperty('min-height', '0', 'important');
+    node.style.setProperty('height', 'auto', 'important');
+    node.style.setProperty('flex-grow', '0', 'important');
+  }
+
+  //The sheet itself: the outermost element on the way up that is not the full screen overlay
+  function panelOf(chain) {
+    for (var i = chain.length - 1; i >= 0; i--) {
+      var r = chain[i].getBoundingClientRect();
+      if (r.height <= window.innerHeight * 0.92 && r.width >= window.innerWidth * 0.8) return chain[i];
+    }
+    return null;
+  }
+
+  //A sheet placed from the top lost its bottom edge when it shrank, put it back on the bottom
+  function anchorBottom(panel) {
+    var pos = getComputedStyle(panel).position;
+    if (pos !== 'fixed' && pos !== 'absolute') return;
+    panel.style.setProperty('top', 'auto', 'important');
+    panel.style.setProperty('bottom', '0px', 'important');
+  }
+
+  //Last resort: the sheet is anchored to the bottom but still has room under the last row, so slide it down off screen
+  function pushDown(chain, last) {
+    for (var i = chain.length - 1; i >= 0; i--) {
+      var el = chain[i];
+      var r = el.getBoundingClientRect();
+      if (r.height > window.innerHeight * 0.92 || r.width < window.innerWidth * 0.8) continue;
+      var before = bottomOf(last);
+      var amount = emptyBelow(last);
+      if (amount < 6) return;
+      var old = el.style.getPropertyValue('margin-bottom');
+      el.style.setProperty('margin-bottom', (-amount) + 'px', 'important');
+      if (bottomOf(last) - before > amount * 0.7) return;
+      if (old) el.style.setProperty('margin-bottom', old);
+      else el.style.removeProperty('margin-bottom');
+    }
+  }
+
+  function trimSheet(menu) {
     if (window.innerWidth > 700 || !menu.isConnected) return;
     var last = lastRow(menu);
     var root = sheetRoot(menu);
     if (!last || !root) return;
-    if (parseFloat(getComputedStyle(root).bottom) > 2) return;  //not a bottom sheet
-    var excess = Math.floor(root.getBoundingClientRect().bottom - last.getBoundingClientRect().bottom - TIGHT);
-    if (excess < 6) return;
-    var node = last;
-    while (node && excess > 0) {
-      for (var s = node.nextElementSibling; s && excess > 0; s = s.nextElementSibling) {
-        if (!isSpacer(s)) continue;
-        excess -= s.getBoundingClientRect().height;
-        s.style.setProperty('display', 'none', 'important');
-      }
-      var cs = getComputedStyle(node);
-      var mb = parseFloat(cs.marginBottom) || 0;
-      if (mb > 0 && excess > 0) {
-        var cm = Math.min(mb, excess);
-        node.style.setProperty('margin-bottom', (mb - cm) + 'px', 'important');
-        excess -= cm;
-      }
-      var pb = node === last ? 0 : parseFloat(cs.paddingBottom) || 0;
-      if (pb > 0 && excess > 0) {
-        var cp = Math.min(pb, excess);
-        node.style.setProperty('padding-bottom', (pb - cp) + 'px', 'important');
-        excess -= cp;
-      }
+    if (emptyBelow(last) < 6) return;
+    //Still sliding in: the next pass measures it
+    if (Math.abs(bottomOf(root) - window.innerHeight) > 3 && root.getBoundingClientRect().height < window.innerHeight * 0.95) return;
+    var chain = [];
+    var child = last;
+    for (var node = last.parentElement; node; node = node.parentElement) {
+      shrinkBelow(node, child, last);
+      chain.push(node);
       if (node === root) break;
-      node = node.parentElement;
+      child = node;
     }
-    if (!second) return;
-    //Still too tall after the padding is gone: the sheet has a fixed height, let it follow its content
-    var left = root.getBoundingClientRect().bottom - last.getBoundingClientRect().bottom - TIGHT;
-    if (left < 12) return;
-    for (var q = menu; q; q = q.parentElement) {
-      if (q !== last) {
-        q.style.setProperty('min-height', '0', 'important');
-        q.style.setProperty('height', 'auto', 'important');
-      }
-      if (q === root) break;
-    }
+    var panel = panelOf(chain);
+    if (panel && bottomOf(panel) < window.innerHeight - 3) anchorBottom(panel);
+    if (emptyBelow(last) >= 6) pushDown(chain, last);
+    //Keep a small margin under the last row
+    var short = -emptyBelow(last);
+    if (panel && short > 1) panel.style.setProperty('padding-bottom', Math.ceil(short) + 'px', 'important');
   }
 
   function arm() {
@@ -421,8 +473,10 @@
       var m = fresh[k];
       if (!lastRow(m)) continue;
       m.setAttribute('data-cl-trim', '');
-      try { trimSheet(m, false); } catch (e) {}
-      setTimeout(function (mm) { try { trimSheet(mm, true); } catch (e) {} }, 380, m);
+      try { trimSheet(m); } catch (e) {}
+      [120, 250, 400, 650, 900, 1400, 2200].forEach(function (ms) {  //the sheet slides in, rows can arrive late, each pass removes what is left
+        setTimeout(function (mm) { try { trimSheet(mm); } catch (e) {} }, ms, m);
+      });
     }
   }
 

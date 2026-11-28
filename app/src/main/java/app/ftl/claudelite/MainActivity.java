@@ -59,6 +59,8 @@ import androidx.webkit.JavaScriptReplyProxy;
 import androidx.webkit.Profile;
 import androidx.webkit.ProfileStore;
 import androidx.webkit.URLUtilCompat;
+import androidx.webkit.UserAgentMetadata;
+import androidx.webkit.WebSettingsCompat;
 import androidx.webkit.WebViewCompat;
 import androidx.webkit.WebViewFeature;
 
@@ -72,7 +74,11 @@ import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.OutputStream;
 import java.text.SimpleDateFormat;
+import java.util.ArrayList;
 import java.util.Collections;
+import java.util.List;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 import java.util.Date;
 import java.util.Locale;
 
@@ -107,6 +113,9 @@ public class MainActivity extends Activity {
     private static final String CHOOSER_JS_OBJECT = "claudeLiteChooser";
     private static final String ACCOUNT_JS_OBJECT = "claudeLiteAccounts";
     private static final String READY_JS_OBJECT = "claudeLiteReady";
+    private static final String AWAKE_JS_OBJECT = "claudeLiteAwake";
+    private static final long AWAKE_MAX_MS = 150000;  //the page refreshes this while a reply streams, so a lost page cannot hold the screen on
+    private final Runnable awakeExpire = () -> setKeepAwake(false);
     private static final long COVER_MAX_MS = 5000;  //never keep the page hidden longer than this
     private View bootCover = null;
     private final Runnable coverTimeout = this::hideCover;
@@ -285,6 +294,15 @@ public class MainActivity extends Activity {
                     Log.w(TAG, "[onReceivedError] " + error.getErrorCode() + ": " + error.getDescription() + " @ " + request.getUrl());
                 }
             }
+
+            //The renderer was killed or crashed. Returning false would take the whole app down, so start a fresh WebView instead.
+            @TargetApi(Build.VERSION_CODES.O)
+            @Override
+            public boolean onRenderProcessGone(WebView view, android.webkit.RenderProcessGoneDetail detail) {
+                Log.w(TAG, "[onRenderProcessGone] crashed=" + detail.didCrash());
+                if (view == chatWebView) barHandler.post(() -> { if (!isFinishing()) restartForAccount(); });
+                return true;
+            }
         });
 
         chatWebView.setDownloadListener((url, userAgent, contentDisposition, mimetype, contentLength) -> {
@@ -377,11 +395,23 @@ public class MainActivity extends Activity {
             coverable = true;
         }
 
+        //Keeps the screen on while a reply streams. The page reports the stop button being shown.
+        if (WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER)
+                && WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
+            WebViewCompat.addWebMessageListener(chatWebView, AWAKE_JS_OBJECT, Collections.singleton(ORIGIN),
+                    (view, message, sourceOrigin, isMainFrame, replyProxy) -> {
+                        if (isMainFrame) setKeepAwake("1".equals(message.getData()));
+                    });
+            WebViewCompat.addDocumentStartJavaScript(chatWebView, readAsset("keep_awake.js"),
+                    Collections.singleton(ORIGIN));
+        }
+
         //Set more options
         chatWebSettings = chatWebView.getSettings();
         //Enable some WebView features
         //Set once at startup and kept. Hides the WebView markers so Google sign-in is accepted.
         chatWebSettings.setUserAgentString(modUserAgent());
+        hideWebViewIdentity(chatWebSettings);
         chatWebSettings.setJavaScriptEnabled(true);
         chatWebSettings.setCacheMode(WebSettings.LOAD_DEFAULT);
         chatWebSettings.setDomStorageEnabled(true);
@@ -403,6 +433,64 @@ public class MainActivity extends Activity {
         focusPromptPending = isAssistIntent(getIntent());
         if (coverable && coversPage(Uri.parse(urlToLoad))) showCover();
         chatWebView.loadUrl(urlToLoad);
+    }
+
+    //Hold the display awake while a reply streams. The page repeats "1" while it streams, and "0" when it is done.
+    private void setKeepAwake(boolean on) {
+        runOnUiThread(() -> {
+            barHandler.removeCallbacks(awakeExpire);
+            if (on) {
+                getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+                barHandler.postDelayed(awakeExpire, AWAKE_MAX_MS);
+            } else {
+                getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+            }
+        });
+    }
+
+    //The WebView user agent loses "wv" and "Version/", but the X-Requested-With header and the client hints still name the app and
+    //"Android WebView". Send what Chrome on the same device sends instead.
+    private void hideWebViewIdentity(WebSettings settings) {
+        try {
+            if (WebViewFeature.isFeatureSupported(WebViewFeature.REQUESTED_WITH_HEADER_ALLOW_LIST)) {
+                WebSettingsCompat.setRequestedWithHeaderOriginAllowList(settings, Collections.<String>emptySet());
+            }
+            if (WebViewFeature.isFeatureSupported(WebViewFeature.USER_AGENT_METADATA)) {
+                WebSettingsCompat.setUserAgentMetadata(settings, chromeMetadata(settings.getUserAgentString()));
+            }
+        } catch (RuntimeException e) {
+            Log.w(TAG, "[hideWebViewIdentity] failed", e);
+        }
+    }
+
+    private static String firstGroup(String regex, String text) {
+        Matcher m = Pattern.compile(regex).matcher(text);
+        return m.find() ? m.group(1) : null;
+    }
+
+    private static UserAgentMetadata chromeMetadata(String ua) {
+        UserAgentMetadata.Builder b = new UserAgentMetadata.Builder().setPlatform("Android").setMobile(true);
+        String full = firstGroup("\\bChrome/(\\d+(?:\\.\\d+)*)", ua);
+        if (full != null) {
+            String major = full.contains(".") ? full.substring(0, full.indexOf('.')) : full;
+            List<UserAgentMetadata.BrandVersion> brands = new ArrayList<>();
+            brands.add(new UserAgentMetadata.BrandVersion.Builder().setBrand("Not/A)Brand").setMajorVersion("8").setFullVersion("8.0.0.0").build());
+            brands.add(new UserAgentMetadata.BrandVersion.Builder().setBrand("Chromium").setMajorVersion(major).setFullVersion(full).build());
+            brands.add(new UserAgentMetadata.BrandVersion.Builder().setBrand("Google Chrome").setMajorVersion(major).setFullVersion(full).build());
+            b.setFullVersion(full).setBrandVersionList(brands);
+        }
+        //Mobile Chrome sends an empty architecture and the default bitness
+        b.setArchitecture("").setBitness(UserAgentMetadata.BITNESS_DEFAULT);
+        String platform = firstGroup("Android\\s+(\\d+(?:\\.\\d+)*)", ua);
+        if (platform != null) b.setPlatformVersion(platform);
+        String model = firstGroup("Android\\s+[\\d.]+;\\s*([^;)]+)", ua);
+        if (model != null) {
+            int at = model.indexOf(" Build/");
+            if (at >= 0) model = model.substring(0, at);
+            model = model.trim();
+            if (!model.isEmpty()) b.setModel(model);
+        }
+        return b.build();
     }
 
     //Only the new chat and chat pages wait for the header and prompt box
@@ -507,12 +595,20 @@ public class MainActivity extends Activity {
         ps.setAllowFileAccess(false);
         ps.setSaveFormData(false);
         ps.setUserAgentString(chatWebSettings.getUserAgentString());
+        hideWebViewIdentity(ps);
         popup.setBackgroundColor(pageColor);
         chatCookieManager.setAcceptThirdPartyCookies(popup, true);
         popup.setWebViewClient(new WebViewClient() {
             @Override
             public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
                 return routeExternal(request, true);
+            }
+
+            @TargetApi(Build.VERSION_CODES.O)
+            @Override
+            public boolean onRenderProcessGone(WebView view, android.webkit.RenderProcessGoneDetail detail) {
+                barHandler.post(() -> closePopup());
+                return true;
             }
         });
         popup.setWebChromeClient(new WebChromeClient() {
@@ -848,7 +944,7 @@ public class MainActivity extends Activity {
         if (chatWebView.canGoBack() && current != null && !current.equals("about:blank")) {
             chatWebView.goBack();
         } else {
-            finish();
+            moveTaskToBack(true);  //keep the WebView alive, so the next open resumes instead of loading
         }
     }
 
