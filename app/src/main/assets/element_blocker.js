@@ -991,6 +991,47 @@
     }
   }
 
+  var SB_ID = 'ftl-sb-dock';
+  var SB_BOX = 'all:initial;display:flex;flex:none;align-items:center;gap:4px;margin-left:auto;margin-right:10px;';
+
+  //Top row of the phone sidebar (close button, logo). Null while the sidebar is closed or off screen.
+  //A closed sidebar rests just off the left edge, so it only counts once part of it is on screen and drawn
+  function seeable(e) {
+    for (var n = e; n && n !== document.documentElement; n = n.parentElement) {
+      var cs = getComputedStyle(n);
+      if (cs.display === 'none' || cs.visibility === 'hidden' || parseFloat(cs.opacity) < 0.05) return false;
+    }
+    return true;
+  }
+
+  function sbRow() {
+    var c = document.querySelector('[data-phone-sheet-close]');
+    if (!c) return null;
+    var h = c.closest('.df-phone-sheet-header');
+    var row = h && h.firstElementChild ? h.firstElementChild : (c.parentElement && c.parentElement.parentElement);
+    if (!row) return null;
+    var r = row.getBoundingClientRect();
+    if (r.width < 100 || r.height < 10 || r.right < 40 || r.left > window.innerWidth - 40) return null;
+    return seeable(row) ? row : null;
+  }
+
+  function dockSb(row) {
+    var box = document.getElementById(SB_ID);
+    if (!box) {
+      box = document.createElement('div');
+      box.id = SB_ID;
+      box.style.cssText = SB_BOX;
+    }
+    if (box.parentNode !== row) row.appendChild(box);
+    if (hdrHost.parentNode !== box || box.firstElementChild !== hdrHost) box.insertBefore(hdrHost, box.firstChild);
+    if (st.mode !== 'sb') {
+      st.mode = 'sb';
+      st.size = 32;
+      hdrHost.style.cssText = HDR_HOST + '--hs:32px;';
+    }
+    tidyNav();
+  }
+
   function dock(slot) {
     var size = slotSize(slot);
     if (hdrHost.parentNode !== slot || slot.firstElementChild !== hdrHost) slot.insertBefore(hdrHost, slot.firstChild);
@@ -1022,6 +1063,12 @@
 
   //Header slot first, then the sign-in nav. Returns false when the page has neither yet.
   function place() {
+    var row = sbRow();
+    if (row) {
+      st.seen = Date.now();
+      dockSb(row);
+      return true;
+    }
     var slot = findSlot();
     if (slot) {
       st.seen = Date.now();
@@ -1041,6 +1088,7 @@
   function inPlace() {
     var p = hdrHost.parentNode;
     if (!p || !p.isConnected) return false;
+    if (st.mode === 'sb') return p.id === SB_ID && p.firstElementChild === hdrHost;
     if (st.mode === 'dock') return p.id === SLOT_ID && p.firstElementChild === hdrHost;
     if (st.mode === 'nav') return p.id === NAV_BOX && !!p.parentNode && (p.parentNode.id === NAV_SUB || p.parentNode.firstElementChild === p);
     return false;
@@ -1291,6 +1339,16 @@
     });
     try { new MutationObserver(fastDock).observe(document.documentElement, { childList: true, subtree: true }); } catch (e) {}
     setInterval(sync, 350);
+    //Opening or closing the sidebar: move the buttons while it slides, not on the next tick
+    var burstT = [];
+    var burst = function () {
+      burstT.forEach(clearTimeout);
+      burstT = [0, 70, 160, 280, 420].map(function (ms) {
+        return setTimeout(function () { try { place(); } catch (e) {} }, ms);
+      });
+    };
+    document.addEventListener('click', burst, true);
+    document.addEventListener('touchend', burst, true);
     window.addEventListener('resize', sync);
     sync();
   }

@@ -259,142 +259,23 @@
     return 0;
   };
 
-  //---- Add sheet: remove the empty space below the last row
+  //---- Add sheet gap: the page's hidden Close row must keep its 1px size, then one cheap check once the sheet rests
   var TIGHT = 14;
-
-  function sheetRoot(menu) {
-    for (var p = menu; p && p !== document.body && p !== document.documentElement; p = p.parentElement) {
-      if (getComputedStyle(p).position === 'fixed') return p;
-    }
-    return null;
-  }
-
-  function isSpacer(e) {
-    return !e.hasAttribute('data-cl-tiles') && !norm(e.textContent) && !e.querySelector('button,a,input,svg,img,[role]');
-  }
+  var CAN_SHIFT = !!(window.CSS && typeof window.CSS.supports === 'function' && window.CSS.supports('translate', '0 1px'));
 
   function lastRow(menu) {
-    var items = menu.querySelectorAll('[role^="menuitem"]');
+    var items = menu.querySelectorAll('[role^="menuitem"]:not([data-cds-sheet-control])');
     for (var i = items.length - 1; i >= 0; i--) {
       if (shown(items[i])) return items[i];
     }
     return null;
   }
 
-  function bottomOf(e) {
-    return e.getBoundingClientRect().bottom;
-  }
-
-  //Empty space between the last row and the bottom of the screen, beyond the margin that stays
-  function emptyBelow(last) {
-    return window.innerHeight - bottomOf(last) - TIGHT;
-  }
-
-  function hide(e) {
-    e.style.setProperty('display', 'none', 'important');
-  }
-
-  //Removes what sits under `child` inside `node`: empty siblings, margin, padding, stretched height
-  function shrinkBelow(node, child, last) {
-    var own = bottomOf(node) - bottomOf(child);
-    if (own < 2) return;
-    for (var s = child.nextElementSibling; s; s = s.nextElementSibling) {
-      if (isSpacer(s)) hide(s);
-    }
-    own = bottomOf(node) - bottomOf(child);
-    if (own < 2) return;
-    var cs = getComputedStyle(child);
-    var mb = parseFloat(cs.marginBottom) || 0;
-    if (mb > 0) child.style.setProperty('margin-bottom', '0px', 'important');
-    own = bottomOf(node) - bottomOf(child);
-    if (own < 2) return;
-    var ns = getComputedStyle(node);
-    var pb = parseFloat(ns.paddingBottom) || 0;
-    if (pb > 0) node.style.setProperty('padding-bottom', '0px', 'important');
-    own = bottomOf(node) - bottomOf(child);
-    if (own < 2 || node === last) return;
-    //Still taller than its content: a fixed or stretched height
-    node.style.setProperty('min-height', '0', 'important');
-    node.style.setProperty('height', 'auto', 'important');
-    node.style.setProperty('flex-grow', '0', 'important');
-  }
-
-  //The sheet itself: the outermost element on the way up that is not the full screen overlay
-  function panelOf(chain) {
-    for (var i = chain.length - 1; i >= 0; i--) {
-      var r = chain[i].getBoundingClientRect();
-      if (r.height <= window.innerHeight * 0.92 && r.width >= window.innerWidth * 0.8) return chain[i];
+  function sheetRoot(menu) {
+    for (var p = menu; p && p !== document.body && p !== document.documentElement; p = p.parentElement) {
+      if (getComputedStyle(p).position === 'fixed') return p;
     }
     return null;
-  }
-
-  //A sheet placed from the top lost its bottom edge when it shrank, put it back on the bottom
-  function anchorBottom(panel) {
-    var pos = getComputedStyle(panel).position;
-    if (pos !== 'fixed' && pos !== 'absolute') return;
-    panel.style.setProperty('top', 'auto', 'important');
-    panel.style.setProperty('bottom', '0px', 'important');
-  }
-
-  //Last resort: the sheet is anchored to the bottom but still has room under the last row, so slide it down off screen
-  function pushDown(chain, last) {
-    for (var i = chain.length - 1; i >= 0; i--) {
-      var el = chain[i];
-      var r = el.getBoundingClientRect();
-      if (r.height > window.innerHeight * 0.92 || r.width < window.innerWidth * 0.8) continue;
-      var before = bottomOf(last);
-      var amount = emptyBelow(last);
-      if (amount < 6) return;
-      var old = el.style.getPropertyValue('margin-bottom');
-      el.style.setProperty('margin-bottom', (-amount) + 'px', 'important');
-      if (bottomOf(last) - before > amount * 0.7) return;
-      if (old) el.style.setProperty('margin-bottom', old);
-      else el.style.removeProperty('margin-bottom');
-    }
-  }
-
-  function trimSheet(menu) {
-    if (window.innerWidth > 700 || !menu.isConnected) return;
-    var last = lastRow(menu);
-    var root = sheetRoot(menu);
-    if (!last || !root) return;
-    if (emptyBelow(last) < 6) return;
-    //Still sliding in: the next pass measures it
-    if (Math.abs(bottomOf(root) - window.innerHeight) > 3 && root.getBoundingClientRect().height < window.innerHeight * 0.95) return;
-    var chain = [];
-    var child = last;
-    for (var node = last.parentElement; node; node = node.parentElement) {
-      shrinkBelow(node, child, last);
-      chain.push(node);
-      if (node === root) break;
-      child = node;
-    }
-    var panel = panelOf(chain);
-    if (panel && bottomOf(panel) < window.innerHeight - 3) anchorBottom(panel);
-    if (emptyBelow(last) >= 6) pushDown(chain, last);
-    //Keep a small margin under the last row
-    var short = -emptyBelow(last);
-    if (panel && short > 1) panel.style.setProperty('padding-bottom', Math.ceil(short) + 'px', 'important');
-  }
-
-
-  //---- Add sheet, second pass: measure what is painted and slide the sheet down by the gap that is left
-  var CAN_SHIFT = !!(window.CSS && typeof window.CSS.supports === 'function' && window.CSS.supports('translate', '0 1px'));
-
-  //The lowest text, icon or input in the sheet
-  function lowest(panel) {
-    var max = -1e9;
-    var all = panel.getElementsByTagName('*');
-    for (var i = 0; i < all.length; i++) {
-      var e = all[i];
-      if (e.ownerSVGElement) continue;
-      var tag = e.tagName.toLowerCase();
-      if (!(tag === 'svg' || tag === 'img' || tag === 'input' || (!e.children.length && norm(e.textContent)))) continue;
-      var r = e.getBoundingClientRect();
-      if (r.width < 6 || r.height < 6) continue;
-      if (r.bottom > max) max = r.bottom;
-    }
-    return max;
   }
 
   //The sheet: the outermost ancestor of the menu that is not the full screen layer
@@ -413,44 +294,23 @@
     return root && root.getBoundingClientRect().height <= window.innerHeight * 0.92 ? root : null;
   }
 
-  function settle(menu) {
-    if (!CAN_SHIFT || window.innerWidth > 700 || menu.__clRun || !shown(menu)) return;
-    menu.__clRun = true;
-    var frames = 0;
-    var still = 0;
-    var prev = -1e9;
-    (function step() {
-      if (!menu.isConnected || ++frames > 240) {
-        menu.__clRun = false;
-        return;
-      }
-      try {
-        var panel = sheetPanel(menu);
-        if (panel) {
-          var pr = panel.getBoundingClientRect();
-          var low = lowest(panel);
-          var off = panel.__clOff || 0;
-          var next = off;
-          still = Math.abs(pr.top - prev) < 0.5 ? still + 1 : 0;
-          prev = pr.top;
-          if (low > -1e8) {
-            if (still >= 2) {
-              //At rest: what is left between the last content and the screen edge
-              next = off + (window.innerHeight - low - TIGHT);
-            } else if (pr.bottom >= window.innerHeight - 3 && pr.bottom <= window.innerHeight + pr.height * 0.6) {
-              //Still sliding in: the space under the content inside the sheet does not change, so start at the final value
-              next = pr.bottom - low - TIGHT;
-            }
-          }
-          next = Math.max(0, Math.min(next, window.innerHeight * 0.5));
-          if (Math.abs(next - off) > 1) {
-            panel.__clOff = next;
-            panel.style.setProperty('translate', '0px ' + next + 'px', 'important');
-          }
-        }
-      } catch (e) {}
-      requestAnimationFrame(step);
-    })();
+  //Runs a few times at most, never per frame. Moves the sheet down only by space that is still left under the last row.
+  function fit(menu, n) {
+    if (!menu.isConnected || !CAN_SHIFT) return;
+    var panel = sheetPanel(menu);
+    var last = lastRow(menu);
+    if (!panel || !last) return;
+    var top = Math.round(panel.getBoundingClientRect().top);
+    if (menu.__clTop !== top) {  //still sliding in or growing, look again
+      menu.__clTop = top;
+      if (n < 8) setTimeout(fit, 100, menu, n + 1);
+      return;
+    }
+    var extra = window.innerHeight - last.getBoundingClientRect().bottom - TIGHT;
+    if (extra <= 8) return;
+    var off = (panel.__clOff || 0) + extra;
+    panel.__clOff = off;
+    panel.style.setProperty('translate', '0px ' + Math.min(off, window.innerHeight * 0.4) + 'px', 'important');
   }
 
   function arm() {
@@ -541,21 +401,17 @@
       var up = findUpload(menus[i]) || guessUpload(menus[i]);
       if (up) handleUpload(up);
     }
-    if (!document.querySelector('[data-cl-menu]')) return;
-    var items = document.querySelectorAll('[data-cl-menu] [role^="menuitem"]:not([data-cl-item])');
-    for (var j = 0; j < items.length; j++) items[j].setAttribute('data-cl-item', '');
-    var fresh = document.querySelectorAll('[data-cl-menu]:not([data-cl-trim])');
-    for (var k = 0; k < fresh.length; k++) {
-      var m = fresh[k];
-      if (!lastRow(m)) continue;
-      m.setAttribute('data-cl-trim', '');
-      try { trimSheet(m); } catch (e) {}
-      [120, 250, 400, 650, 900, 1400, 2200].forEach(function (ms) {  //the sheet slides in, rows can arrive late, each pass removes what is left
-        setTimeout(function (mm) { try { trimSheet(mm); } catch (e) {} }, ms, m);
-      });
-    }
     var live = document.querySelectorAll('[data-cl-menu]');
-    for (var q = 0; q < live.length; q++) settle(live[q]);
+    if (!live.length) return;
+    //The hidden Close row stays untouched: a taller one stretches the sheet and leaves the gap under Memory
+    var items = document.querySelectorAll('[data-cl-menu] [role^="menuitem"]:not([data-cl-item]):not([data-cds-sheet-control])');
+    for (var j = 0; j < items.length; j++) items[j].setAttribute('data-cl-item', '');
+    for (var k = 0; k < live.length; k++) {
+      var m = live[k];
+      if (m.__clFit || !lastRow(m)) continue;
+      m.__clFit = true;
+      setTimeout(fit, 380, m, 0);
+    }
   }
 
   //Fallback when there is no hidden input: tap Choose files or photos on the sheet
@@ -606,10 +462,28 @@
 
   whenRoot(function () { addStyle('cl-boot-style', BOOT_CSS); });
 
+  //Most page changes have nothing to do with menus: skip the document scans for them
+  function relevant(recs) {
+    if (armedUntil > Date.now()) return true;
+    for (var i = 0; i < recs.length; i++) {
+      var r = recs[i];
+      var t = r.target;
+      if (t && t.nodeType === 1 && t.closest && t.closest('[role="menu"]')) return true;
+      var a = r.addedNodes;
+      for (var j = 0; j < a.length; j++) {
+        var n = a[j];
+        if (n.nodeType !== 1) continue;
+        if (n.getAttribute('role') === 'menu' || (n.querySelector && n.querySelector('[role="menu"]'))) return true;
+      }
+    }
+    return false;
+  }
+
   function start() {
     addStyle('cl-add-style', SHEET_CSS);
     try {
-      new MutationObserver(function () {
+      new MutationObserver(function (recs) {
+        if (!relevant(recs)) return;
         try { scan(); } catch (e) {}
       }).observe(document.documentElement, { childList: true, subtree: true });
     } catch (e) {}

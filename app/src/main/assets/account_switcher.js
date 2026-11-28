@@ -144,7 +144,7 @@
   function refreshVisibility() {
     if (!pillHost) return;
     var off = pillHost.style.getPropertyPriority('display') === 'important';
-    var hide = !showHere();
+    var hide = !showHere() && mode !== 'sb';
     if (hide && !off) pillHost.style.setProperty('display', 'none', 'important');
     else if (!hide && off) pillHost.style.setProperty('display', 'inline-flex');
   }
@@ -431,6 +431,52 @@
     }
   }
 
+  var SB_ID = 'ftl-sb-dock';
+  var SB_BOX = 'all:initial;display:flex;flex:none;align-items:center;gap:4px;margin-left:auto;margin-right:10px;';
+
+  //Top row of the phone sidebar (close button, logo). Null while the sidebar is closed or off screen.
+  //A closed sidebar rests just off the left edge, so it only counts once part of it is on screen and drawn
+  function seeable(e) {
+    for (var n = e; n && n !== document.documentElement; n = n.parentElement) {
+      var cs = getComputedStyle(n);
+      if (cs.display === 'none' || cs.visibility === 'hidden' || parseFloat(cs.opacity) < 0.05) return false;
+    }
+    return true;
+  }
+
+  function sbRow() {
+    var c = document.querySelector('[data-phone-sheet-close]');
+    if (!c) return null;
+    var h = c.closest('.df-phone-sheet-header');
+    var row = h && h.firstElementChild ? h.firstElementChild : (c.parentElement && c.parentElement.parentElement);
+    if (!row) return null;
+    var r = row.getBoundingClientRect();
+    if (r.width < 100 || r.height < 10 || r.right < 40 || r.left > window.innerWidth - 40) return null;
+    return seeable(row) ? row : null;
+  }
+
+  function dockSb(row) {
+    var box = document.getElementById(SB_ID);
+    if (!box) {
+      box = document.createElement('div');
+      box.id = SB_ID;
+      box.style.cssText = SB_BOX;
+    }
+    if (box.parentNode !== row) row.appendChild(box);
+    var anchor = document.getElementById('ftl-blocker-hdr');  //the element blocker button stays first
+    var after = anchor && anchor.parentNode === box;
+    if (pillHost.parentNode !== box || (after && pillHost.previousSibling !== anchor)) {
+      box.insertBefore(pillHost, after ? anchor.nextSibling : box.firstChild);
+    }
+    if (mode !== 'sb') {
+      mode = 'sb';
+      size = 32;
+      pillHost.style.cssText = PILL_HOST + '--hs:32px;';
+    }
+    tidyNav();
+    refreshVisibility();
+  }
+
   function dock(slot) {
     var anchor = document.getElementById('ftl-blocker-hdr');  //the element blocker button stays first
     var after = anchor && anchor.parentNode === slot;
@@ -469,6 +515,12 @@
 
   //Header slot first, then the sign-in nav. Returns false when the page has neither yet.
   function place() {
+    var row = sbRow();
+    if (row) {
+      seen = Date.now();
+      dockSb(row);
+      return true;
+    }
     var slot = findSlot();
     if (slot) {
       seen = Date.now();
@@ -488,6 +540,7 @@
   function inPlace() {
     var p = pillHost.parentNode;
     if (!p || !p.isConnected) return false;
+    if (mode === 'sb') return p.id === SB_ID && (!document.getElementById('ftl-blocker-hdr') || document.getElementById('ftl-blocker-hdr').parentNode !== p || pillHost.previousSibling === document.getElementById('ftl-blocker-hdr'));
     if (mode === 'dock') {
       var anchor = document.getElementById('ftl-blocker-hdr');
       var after = anchor && anchor.parentNode === p;
@@ -509,7 +562,7 @@
     if (document.hidden || !pillHost) return;
     ticks++;
     if (sheetHost && !sheetHost.isConnected && document.documentElement) document.documentElement.appendChild(sheetHost);
-    if (mode !== 'nav' && inPlace() && stillShown() && ticks % 10) {
+    if (mode !== 'nav' && mode !== 'sb' && !sbRow() && inPlace() && stillShown() && ticks % 10) {
       seen = Date.now();
     } else if (!place() && Date.now() - seen > FLOAT_MS) {
       floating();
@@ -600,6 +653,16 @@
     });
     try { new MutationObserver(fastDock).observe(document.documentElement, { childList: true, subtree: true }); } catch (e) {}
     setInterval(sync, 500);
+    //Opening or closing the sidebar: move the button while it slides, not on the next tick
+    var burstT = [];
+    var burst = function () {
+      burstT.forEach(clearTimeout);
+      burstT = [0, 70, 160, 280, 420].map(function (ms) {
+        return setTimeout(function () { try { place(); } catch (e) {} }, ms);
+      });
+    };
+    document.addEventListener('click', burst, true);
+    document.addEventListener('touchend', burst, true);
     sync();
   }
 
