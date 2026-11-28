@@ -6,4 +6,6 @@
     <string name="download_failed">Download failed</string>
     <string name="no_app_for_link">No app found to open this link</string>
     <string name="mic_permission_denied">Microphone permission denied</string>
+    <string name="accounts_unsupported">Multiple accounts need Android System WebView 110 or newer. Update it from the Play Store.</string>
+    <string name="account_failed">Could not open this account. Using the first account instead.</string>
 </resources>

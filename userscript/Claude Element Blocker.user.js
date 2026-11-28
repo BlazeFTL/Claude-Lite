@@ -918,6 +918,23 @@
     }
   }
 
+  //Docks in the same frame the page draws its header, so the button is there with the header and not up to a third of a second later
+  var fastQueued = false;
+  function fastDock() {
+    if (!hdrHost || fastQueued) return;
+    var p = hdrHost.parentNode;
+    if (st.mode === 'dock' && p && p.isConnected && p.id === 'dframe-header-actions-slot' && p.firstElementChild === hdrHost) return;
+    fastQueued = true;
+    requestAnimationFrame(function () {
+      fastQueued = false;
+      var slot = findSlot();
+      if (slot) {
+        st.seen = Date.now();
+        dock(slot);
+      }
+    });
+  }
+
   function sync() {
     if (!host || document.hidden) return;
     if (!host.isConnected && document.documentElement) document.documentElement.appendChild(host);
@@ -1145,6 +1162,18 @@
     [backdrop, sheet, bar, pill, toastEl].forEach(function (e) { shadow.appendChild(e); });
     document.documentElement.appendChild(host);
     bindPickEvents();
+    (window.__clBackHooks = window.__clBackHooks || []).push(function () {
+      if (sheet.classList.contains('on')) {
+        closeSheet();
+        return true;
+      }
+      if (pick.on && !pick.min) {
+        stopPick();
+        return true;
+      }
+      return false;
+    });
+    try { new MutationObserver(fastDock).observe(document.documentElement, { childList: true, subtree: true }); } catch (e) {}
     setInterval(sync, 350);
     window.addEventListener('resize', sync);
     sync();

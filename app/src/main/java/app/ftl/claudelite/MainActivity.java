@@ -21,6 +21,7 @@ import android.app.Activity;
 import android.app.AlertDialog;
 import android.app.DownloadManager;
 import android.content.ContentResolver;
+import android.content.ClipData;
 import android.content.ContentValues;
 import android.content.Context;
 import android.content.Intent;
@@ -53,10 +54,16 @@ import android.widget.Toast;
 import android.webkit.ValueCallback;
 import android.net.Uri;
 
+import androidx.core.content.FileProvider;
+import androidx.webkit.JavaScriptReplyProxy;
+import androidx.webkit.Profile;
+import androidx.webkit.ProfileStore;
 import androidx.webkit.URLUtilCompat;
 import androidx.webkit.WebViewCompat;
 import androidx.webkit.WebViewFeature;
 
+import org.json.JSONArray;
+import org.json.JSONException;
 import org.json.JSONObject;
 
 
@@ -96,6 +103,23 @@ public class MainActivity extends Activity {
 
     private ValueCallback<Uri[]> mUploadMessage;
     private final static int FILE_CHOOSER_REQUEST_CODE = 1;
+    private final static int CAMERA_REQUEST_CODE = 2;
+    private static final String CHOOSER_JS_OBJECT = "claudeLiteChooser";
+    private static final String ACCOUNT_JS_OBJECT = "claudeLiteAccounts";
+    private static final String READY_JS_OBJECT = "claudeLiteReady";
+    private static final long COVER_MAX_MS = 5000;  //never keep the page hidden longer than this
+    private View bootCover = null;
+    private final Runnable coverTimeout = this::hideCover;
+    private static final String DEFAULT_PROFILE = "Default";
+    private String chooserHint = null;  //camera, photos or files, set by the Add sheet tiles for the next file chooser
+    private long chooserHintAt = 0;
+    private File cameraFile = null;
+    private Uri cameraUri = null;
+
+    //Accounts: each one has its own WebView profile, so cookies, storage and cache stay separate
+    private JSONArray accounts = new JSONArray();
+    private String activeId = "a0";
+    private String activeProfile = DEFAULT_PROFILE;
     private final static int STORAGE_PERMISSION_REQUEST_CODE = 101;
 
     private static final String ORIGIN = "https://claude.ai";
@@ -122,8 +146,13 @@ public class MainActivity extends Activity {
         super.onCreate(savedInstanceState);
         setContentView(R.layout.activity_main);
 
-        //Create the WebView
-        chatWebView = findViewById(R.id.chatWebView);
+        //Create the WebView. The account's profile has to be set before the WebView is used.
+        loadAccounts();
+        android.view.ViewGroup rootView = findViewById(R.id.root);
+        chatWebView = new WebView(this);
+        rootView.addView(chatWebView, 0, new android.widget.FrameLayout.LayoutParams(
+                android.view.ViewGroup.LayoutParams.MATCH_PARENT, android.view.ViewGroup.LayoutParams.MATCH_PARENT));
+        applyProfile(chatWebView);
         assetCache = new AssetCache(getApplicationContext());
         pageColor = savedBarColor();
         chatWebView.setBackgroundColor(pageColor);
@@ -131,7 +160,7 @@ public class MainActivity extends Activity {
         registerForContextMenu(chatWebView);
 
         //Set cookie options
-        chatCookieManager = CookieManager.getInstance();
+        chatCookieManager = cookieManager();
         chatCookieManager.setAcceptCookie(true);
         chatCookieManager.setAcceptThirdPartyCookies(chatWebView, true);  //the login captcha runs in a third-party frame
 
@@ -156,6 +185,16 @@ public class MainActivity extends Activity {
                 }
 
                 mUploadMessage = filePathCallback;
+
+                //The Add sheet tiles say which picker the user wants
+                String hint = takeChooserHint();
+                boolean multiple = fileChooserParams.getMode() == FileChooserParams.MODE_OPEN_MULTIPLE;
+                chatWebView.evaluateJavascript("window.__clChooserAt=Date.now()", null);
+                //A tile, or a page input with the capture attribute, asks for the camera
+                boolean camera = "camera".equals(hint)
+                        || (fileChooserParams.isCaptureEnabled() && acceptsImages(fileChooserParams.getAcceptTypes()));
+                if (camera && launchCamera()) return true;
+                if ("photos".equals(hint) && launchChooser(photoIntent(multiple))) return true;
 
                 //createIntent() carries the accept types the page asked for
                 Intent intent = null;
@@ -242,6 +281,7 @@ public class MainActivity extends Activity {
             @Override
             public void onReceivedError(WebView view, WebResourceRequest request, WebResourceError error) {
                 if (request != null && request.isForMainFrame()) {
+                    hideCover();
                     Log.w(TAG, "[onReceivedError] " + error.getErrorCode() + ": " + error.getDescription() + " @ " + request.getUrl());
                 }
             }
@@ -255,7 +295,7 @@ public class MainActivity extends Activity {
             Uri source = Uri.parse(url);
             Log.d(TAG,"DownloadManager: " + url);
             DownloadManager.Request request = new DownloadManager.Request(source);
-            request.addRequestHeader("Cookie", CookieManager.getInstance().getCookie(url));
+            request.addRequestHeader("Cookie", chatCookieManager.getCookie(url));
             request.addRequestHeader("Accept", "text/html, application/xhtml+xml, *" + "/" + "*");
             request.addRequestHeader("Accept-Language", "en-US,en;q=0.9");
             request.addRequestHeader("Referer", url);
@@ -282,6 +322,33 @@ public class MainActivity extends Activity {
                     Collections.singleton(ORIGIN));
         }
 
+        //Camera, Photos and Files tiles tell which picker the next file chooser should open
+        if (WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER)) {
+            WebViewCompat.addWebMessageListener(chatWebView, CHOOSER_JS_OBJECT, Collections.singleton(ORIGIN),
+                    (view, message, sourceOrigin, isMainFrame, replyProxy) -> {
+                        String kind = message.getData();
+                        if ("camera".equals(kind) || "photos".equals(kind) || "files".equals(kind)) {
+                            chooserHint = kind;
+                            chooserHintAt = android.os.SystemClock.uptimeMillis();
+                        }
+                    });
+        }
+        //Add sheet tweaks: bigger rows, picker tiles, direct file picker
+        if (WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
+            WebViewCompat.addDocumentStartJavaScript(chatWebView, readAsset("add_sheet.js"),
+                    Collections.singleton(ORIGIN));
+        }
+        //Account button in the page header
+        if (WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER)
+                && WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
+            WebViewCompat.addWebMessageListener(chatWebView, ACCOUNT_JS_OBJECT, Collections.singleton(ORIGIN),
+                    (view, message, sourceOrigin, isMainFrame, replyProxy) -> {
+                        if (isMainFrame) onAccountMessage(message.getData(), replyProxy);
+                    });
+            WebViewCompat.addDocumentStartJavaScript(chatWebView, readAsset("account_switcher.js"),
+                    Collections.singleton(ORIGIN));
+        }
+
         //Element blocker button in the page header, next to the incognito icon
         if (WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
             WebViewCompat.addDocumentStartJavaScript(chatWebView, readAsset("element_blocker.js"),
@@ -295,6 +362,19 @@ public class MainActivity extends Activity {
                     (view, message, sourceOrigin, isMainFrame, replyProxy) -> onPageColor(message.getData()));
             WebViewCompat.addDocumentStartJavaScript(chatWebView, readAsset("theme_sync.js"),
                     Collections.singleton(ORIGIN));
+        }
+
+        //Hides the page behind a cover until Claude has drawn its header and prompt box, so the app opens complete
+        boolean coverable = false;
+        if (WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER)
+                && WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
+            WebViewCompat.addWebMessageListener(chatWebView, READY_JS_OBJECT, Collections.singleton(ORIGIN),
+                    (view, message, sourceOrigin, isMainFrame, replyProxy) -> {
+                        if (isMainFrame) hideCover();
+                    });
+            WebViewCompat.addDocumentStartJavaScript(chatWebView, readAsset("ready_signal.js"),
+                    Collections.singleton(ORIGIN));
+            coverable = true;
         }
 
         //Set more options
@@ -321,7 +401,40 @@ public class MainActivity extends Activity {
         Uri start = viewTarget(getIntent());
         if (start != null) urlToLoad = start.toString();
         focusPromptPending = isAssistIntent(getIntent());
+        if (coverable && coversPage(Uri.parse(urlToLoad))) showCover();
         chatWebView.loadUrl(urlToLoad);
+    }
+
+    //Only the new chat and chat pages wait for the header and prompt box
+    private static boolean coversPage(Uri uri) {
+        String path = uri.getPath();
+        return path == null || path.isEmpty() || path.equals("/") || path.startsWith("/new") || path.startsWith("/chat/");
+    }
+
+    private void showCover() {
+        android.view.ViewGroup root = findViewById(R.id.root);
+        android.widget.FrameLayout cover = new android.widget.FrameLayout(this);
+        cover.setBackgroundColor(pageColor);
+        cover.setClickable(true);  //taps must not reach the page underneath
+        android.widget.ImageView logo = new android.widget.ImageView(this);
+        logo.setImageResource(R.drawable.ic_launcher_foreground);
+        int size = Math.round(getResources().getDisplayMetrics().density * 112);
+        cover.addView(logo, new android.widget.FrameLayout.LayoutParams(size, size, android.view.Gravity.CENTER));
+        root.addView(cover, new android.widget.FrameLayout.LayoutParams(
+                android.view.ViewGroup.LayoutParams.MATCH_PARENT, android.view.ViewGroup.LayoutParams.MATCH_PARENT));
+        bootCover = cover;
+        barHandler.postDelayed(coverTimeout, COVER_MAX_MS);
+    }
+
+    private void hideCover() {
+        if (bootCover == null) return;
+        final View cover = bootCover;
+        bootCover = null;
+        barHandler.removeCallbacks(coverTimeout);
+        cover.animate().alpha(0f).setDuration(140).withEndAction(() -> {
+            android.view.ViewParent parent = cover.getParent();
+            if (parent instanceof android.view.ViewGroup) ((android.view.ViewGroup) parent).removeView(cover);
+        }).start();
     }
 
     @Override
@@ -386,6 +499,7 @@ public class MainActivity extends Activity {
     private boolean openPopup(android.os.Message resultMsg) {
         closePopup();
         WebView popup = new WebView(context);
+        applyProfile(popup);  //a popup has to use the profile of the page that opened it, set before any other call
         WebSettings ps = popup.getSettings();
         ps.setJavaScriptEnabled(true);
         ps.setDomStorageEnabled(true);
@@ -394,7 +508,7 @@ public class MainActivity extends Activity {
         ps.setSaveFormData(false);
         ps.setUserAgentString(chatWebSettings.getUserAgentString());
         popup.setBackgroundColor(pageColor);
-        CookieManager.getInstance().setAcceptThirdPartyCookies(popup, true);
+        chatCookieManager.setAcceptThirdPartyCookies(popup, true);
         popup.setWebViewClient(new WebViewClient() {
             @Override
             public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
@@ -425,7 +539,7 @@ public class MainActivity extends Activity {
         if (parent instanceof android.view.ViewGroup) ((android.view.ViewGroup) parent).removeView(popup);
         popup.stopLoading();
         popup.destroy();
-        if (chatWebView != null) CookieManager.getInstance().flush();
+        if (chatCookieManager != null) chatCookieManager.flush();
     }
 
     private static boolean isAssistIntent(Intent intent) {
@@ -535,7 +649,7 @@ public class MainActivity extends Activity {
         applySystemBars(status, nav);
         barSampling = false;
         if (now < barDeadline || status != targetStatus || nav != targetNav) {
-            barHandler.postDelayed(barSampler, 24);
+            barHandler.postDelayed(barSampler, 40);
         } else {
             barLoop = false;
         }
@@ -563,7 +677,7 @@ public class MainActivity extends Activity {
             return;
         }
         if (barSampling) {
-            barHandler.postDelayed(barSampler, 24);
+            barHandler.postDelayed(barSampler, 40);
             return;
         }
         if (barPixel == null) barPixel = android.graphics.Bitmap.createBitmap(1, 1, android.graphics.Bitmap.Config.ARGB_8888);
@@ -686,30 +800,56 @@ public class MainActivity extends Activity {
     @Override
     protected void onDestroy() {
         closePopup();
+        barHandler.removeCallbacksAndMessages(null);
+        if (chatCookieManager != null) chatCookieManager.flush();
+        if (chatWebView != null) {  //release the profile, an account switch starts a new WebView
+            WebView old = chatWebView;
+            chatWebView = null;
+            android.view.ViewParent parent = old.getParent();
+            if (parent instanceof android.view.ViewGroup) ((android.view.ViewGroup) parent).removeView(old);
+            old.stopLoading();
+            old.destroy();
+        }
         super.onDestroy();
     }
 
     @Override
-    public boolean onKeyDown(int keyCode, KeyEvent event) {
-        //Credit (CC BY-SA 3.0): https://stackoverflow.com/a/6077173
-        if (event.getAction() == KeyEvent.ACTION_DOWN) {
-            switch (keyCode) {
-                case KeyEvent.KEYCODE_BACK:
-                    if (popupView != null) {
-                        if (popupView.canGoBack()) popupView.goBack();
-                        else closePopup();
-                        return true;
-                    }
-                    String current = chatWebView.getUrl();
-                    if (chatWebView.canGoBack() && current != null && !current.equals("about:blank")) {
-                        chatWebView.goBack();
-                    } else {
-                        finish();
-                    }
-                    return true;
-            }
+    @SuppressWarnings("deprecation")
+    public void onBackPressed() {
+        if (popupView != null) {
+            if (popupView.canGoBack()) popupView.goBack();
+            else closePopup();
+            return;
         }
-        return super.onKeyDown(keyCode, event);
+        if (chatWebView == null) {
+            finish();
+            return;
+        }
+        //The page closes its own layers first: sheets, menus, the sidebar. Otherwise go back or leave.
+        final boolean[] answered = {false};
+        chatWebView.evaluateJavascript("(function(){try{return window.__clBack?window.__clBack():0}catch(e){return 0}})()", value -> {
+            if (answered[0]) return;
+            answered[0] = true;
+            if (!"1".equals(value)) goBackOrExit();
+        });
+        barHandler.postDelayed(() -> {  //a page that does not answer must not trap the button
+            if (answered[0]) return;
+            answered[0] = true;
+            goBackOrExit();
+        }, 350);
+    }
+
+    private void goBackOrExit() {
+        if (chatWebView == null) {
+            finish();
+            return;
+        }
+        String current = chatWebView.getUrl();
+        if (chatWebView.canGoBack() && current != null && !current.equals("about:blank")) {
+            chatWebView.goBack();
+        } else {
+            finish();
+        }
     }
 
     private String readAsset(String name) {
@@ -825,12 +965,29 @@ public class MainActivity extends Activity {
     @Override
     protected void onActivityResult(int requestCode, int resultCode, Intent intent) {
         super.onActivityResult(requestCode, resultCode, intent);
-        if (requestCode == FILE_CHOOSER_REQUEST_CODE) {
+        if (requestCode == FILE_CHOOSER_REQUEST_CODE || requestCode == CAMERA_REQUEST_CODE) {
+            File photo = cameraFile;
+            Uri photoUri = cameraUri;
+            cameraFile = null;
+            cameraUri = null;
             if (mUploadMessage == null) return;
-            //Handles a single file and a multi selection (ClipData)
-            Uri[] result = WebChromeClient.FileChooserParams.parseResult(resultCode, intent);
+            Uri[] result;
+            if (requestCode == CAMERA_REQUEST_CODE) {
+                boolean taken = resultCode == RESULT_OK && photo != null && photo.length() > 0;
+                result = taken ? new Uri[]{photoUri} : null;
+                if (!taken && photo != null) {
+                    //noinspection ResultOfMethodCallIgnored
+                    photo.delete();
+                }
+            } else {
+                //Handles a single file and a multi selection (ClipData)
+                result = WebChromeClient.FileChooserParams.parseResult(resultCode, intent);
+            }
             mUploadMessage.onReceiveValue(result);
             mUploadMessage = null;
+            if (result == null && chatWebView != null) {  //closes the Add sheet that is still open behind the picker
+                chatWebView.evaluateJavascript("window.__clChooserCancelled&&window.__clChooserCancelled()", null);
+            }
         }
     }
 
@@ -848,7 +1005,7 @@ public class MainActivity extends Activity {
                 }
                 Uri source = Uri.parse(url);
                 DownloadManager.Request request = new DownloadManager.Request(source);
-                request.addRequestHeader("Cookie", CookieManager.getInstance().getCookie(url));
+                request.addRequestHeader("Cookie", chatCookieManager.getCookie(url));
                 request.addRequestHeader("Accept", "text/html, application/xhtml+xml, *" + "/" + "*");
                 request.addRequestHeader("Accept-Language", "en-US,en;q=0.9");
                 request.addRequestHeader("Referer", url);
@@ -889,6 +1046,301 @@ public class MainActivity extends Activity {
             if (granted && download != null) downloadBlob(download[0], download[1], download[2]);
             else Toast.makeText(context, R.string.download_failed, Toast.LENGTH_SHORT).show();
         }
+    }
+
+
+    //---- File chooser: Camera, Photos and Files tiles of the Add sheet
+
+    //The tile sets the hint right before it opens the page's own upload flow, so it only counts for a short time
+    private String takeChooserHint() {
+        String kind = chooserHint;
+        boolean fresh = android.os.SystemClock.uptimeMillis() - chooserHintAt < 15000;
+        chooserHint = null;
+        return fresh ? kind : null;
+    }
+
+    private boolean launchChooser(Intent intent) {
+        try {
+            startActivityForResult(intent, FILE_CHOOSER_REQUEST_CODE);
+            return true;
+        } catch (RuntimeException e) {  //ActivityNotFoundException or a picker that refuses the extras
+            Log.w(TAG, "[launchChooser] " + intent.getAction(), e);
+            return false;
+        }
+    }
+
+    //The Files app, showing images
+    private static Intent photoIntent(boolean multiple) {
+        Intent get = new Intent(Intent.ACTION_GET_CONTENT);
+        get.addCategory(Intent.CATEGORY_OPENABLE);
+        get.setType("image/*");
+        if (multiple) get.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
+        return get;
+    }
+
+    private static boolean acceptsImages(String[] types) {
+        if (types == null || types.length == 0) return true;
+        for (String type : types) {
+            String t = type == null ? "" : type.trim().toLowerCase(Locale.ROOT);
+            if (t.isEmpty() || t.equals("*/*") || t.startsWith("image/")
+                    || t.matches("\\.(jpe?g|png|webp|gif|heic|heif)")) return true;
+        }
+        return false;
+    }
+
+    //The photo goes to the app cache and is handed to the page as a content URI
+    private boolean launchCamera() {
+        try {
+            File dir = new File(getCacheDir(), "camera");
+            if (!dir.isDirectory() && !dir.mkdirs()) return false;
+            File[] stale = dir.listFiles();
+            long limit = System.currentTimeMillis() - 24L * 3600 * 1000;
+            if (stale != null) {
+                for (File f : stale) {
+                    //noinspection ResultOfMethodCallIgnored
+                    if (f.lastModified() < limit) f.delete();
+                }
+            }
+            String stamp = new SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(new Date());
+            File file = File.createTempFile("IMG_" + stamp + "_", ".jpg", dir);
+            Uri uri = FileProvider.getUriForFile(this, getPackageName() + ".fileprovider", file);
+            Intent intent = new Intent(MediaStore.ACTION_IMAGE_CAPTURE);
+            intent.putExtra(MediaStore.EXTRA_OUTPUT, uri);
+            intent.setClipData(ClipData.newRawUri("", uri));
+            intent.addFlags(Intent.FLAG_GRANT_WRITE_URI_PERMISSION | Intent.FLAG_GRANT_READ_URI_PERMISSION);
+            cameraFile = file;
+            cameraUri = uri;
+            startActivityForResult(intent, CAMERA_REQUEST_CODE);
+            return true;
+        } catch (IOException | RuntimeException e) {
+            Log.w(TAG, "[launchCamera] failed", e);
+            cameraFile = null;
+            cameraUri = null;
+            return false;
+        }
+    }
+
+    //---- Accounts
+
+    private Boolean multiProfile = null;
+
+    private boolean profilesSupported() {
+        if (multiProfile == null) multiProfile = WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE);
+        return multiProfile;
+    }
+
+    private static JSONObject newAccount(String id, String profile) {
+        JSONObject a = new JSONObject();
+        try {
+            a.put("id", id);
+            a.put("profile", profile);
+            a.put("name", "");
+            a.put("email", "");
+        } catch (JSONException ignored) {
+        }
+        return a;
+    }
+
+    private JSONObject findAccount(String id) {
+        for (int i = 0; i < accounts.length(); i++) {
+            JSONObject a = accounts.optJSONObject(i);
+            if (a != null && a.optString("id").equals(id)) return a;
+        }
+        return null;
+    }
+
+    private void saveAccounts() {
+        getSharedPreferences(PREFS, MODE_PRIVATE).edit()
+                .putString("accounts", accounts.toString())
+                .putString("active_account", activeId)
+                .apply();
+    }
+
+    //The first account is the WebView's default profile, so an existing sign-in is kept
+    private void loadAccounts() {
+        android.content.SharedPreferences sp = getSharedPreferences(PREFS, MODE_PRIVATE);
+        try {
+            accounts = new JSONArray(sp.getString("accounts", "[]"));
+        } catch (JSONException e) {
+            accounts = new JSONArray();
+        }
+        if (accounts.length() == 0) {
+            accounts = new JSONArray();
+            accounts.put(newAccount("a0", DEFAULT_PROFILE));
+        }
+        activeId = sp.getString("active_account", "a0");
+        JSONObject active = findAccount(activeId);
+        if (active == null) {
+            active = accounts.optJSONObject(0);
+            activeId = active.optString("id");
+        }
+        activeProfile = profilesSupported() ? active.optString("profile", DEFAULT_PROFILE) : DEFAULT_PROFILE;
+        saveAccounts();
+    }
+
+    //Has to run before the WebView loads anything. A popup needs the profile of the page that opened it.
+    private boolean applyProfile(WebView view) {
+        if (!profilesSupported() || DEFAULT_PROFILE.equals(activeProfile)) return true;
+        try {
+            WebViewCompat.setProfile(view, activeProfile);
+            return true;
+        } catch (RuntimeException e) {
+            Log.w(TAG, "[applyProfile] " + activeProfile, e);
+            if (view == chatWebView) {  //never let another account sign in on the default profile
+                for (int i = 0; i < accounts.length(); i++) {
+                    JSONObject a = accounts.optJSONObject(i);
+                    if (a != null && DEFAULT_PROFILE.equals(a.optString("profile", DEFAULT_PROFILE))) {
+                        activeId = a.optString("id");
+                        break;
+                    }
+                }
+                activeProfile = DEFAULT_PROFILE;
+                saveAccounts();
+                Toast.makeText(context, R.string.account_failed, Toast.LENGTH_LONG).show();
+            }
+            return false;
+        }
+    }
+
+    private CookieManager cookieManager() {
+        if (profilesSupported() && !DEFAULT_PROFILE.equals(activeProfile)) {
+            try {
+                return ProfileStore.getInstance().getOrCreateProfile(activeProfile).getCookieManager();
+            } catch (RuntimeException e) {
+                Log.w(TAG, "[cookieManager] " + activeProfile, e);
+            }
+        }
+        return CookieManager.getInstance();
+    }
+
+    private String accountsJson() {
+        JSONObject out = new JSONObject();
+        try {
+            JSONArray list = new JSONArray();
+            for (int i = 0; i < accounts.length(); i++) {
+                JSONObject a = accounts.optJSONObject(i);
+                if (a == null) continue;
+                JSONObject item = new JSONObject();
+                item.put("id", a.optString("id"));
+                item.put("name", a.optString("name"));
+                item.put("email", a.optString("email"));
+                list.put(item);
+            }
+            out.put("active", activeId);
+            out.put("supported", profilesSupported());
+            out.put("accounts", list);
+        } catch (JSONException ignored) {
+        }
+        return out.toString();
+    }
+
+    private void onAccountMessage(String data, JavaScriptReplyProxy reply) {
+        JSONObject m;
+        try {
+            m = new JSONObject(data);
+        } catch (JSONException | NullPointerException e) {
+            return;
+        }
+        switch (m.optString("t")) {
+            case "identity": {
+                JSONObject a = findAccount(activeId);
+                String name = m.optString("name").trim();
+                String email = m.optString("email").trim();
+                if (a != null && (!name.isEmpty() || !email.isEmpty())
+                        && (!name.equals(a.optString("name")) || !email.equals(a.optString("email")))) {
+                    try {
+                        a.put("name", name);
+                        a.put("email", email);
+                        saveAccounts();
+                    } catch (JSONException ignored) {
+                    }
+                }
+                break;
+            }
+            case "switch":
+                switchAccount(m.optString("id"));
+                return;
+            case "add":
+                addAccount();
+                return;
+            case "remove":
+                removeAccount(m.optString("id"));
+                break;
+            default:
+                break;
+        }
+        reply.postMessage(accountsJson());
+    }
+
+    //A new WebView gets the other profile, so the activity starts over
+    private void restartForAccount() {
+        if (chatCookieManager != null) chatCookieManager.flush();
+        setIntent(new Intent(Intent.ACTION_MAIN));  //do not replay a sign-in link in the other account
+        focusPromptPending = false;
+        recreate();
+    }
+
+    private void switchAccount(String id) {
+        if (id.equals(activeId) || findAccount(id) == null) return;
+        if (!profilesSupported()) {
+            Toast.makeText(context, R.string.accounts_unsupported, Toast.LENGTH_LONG).show();
+            return;
+        }
+        activeId = id;
+        saveAccounts();
+        restartForAccount();
+    }
+
+    private void addAccount() {
+        if (!profilesSupported()) {
+            Toast.makeText(context, R.string.accounts_unsupported, Toast.LENGTH_LONG).show();
+            return;
+        }
+        android.content.SharedPreferences sp = getSharedPreferences(PREFS, MODE_PRIVATE);
+        int n = sp.getInt("account_seq", 1);
+        String profile = "acct_" + n;
+        try {
+            ProfileStore.getInstance().getOrCreateProfile(profile);
+        } catch (RuntimeException e) {
+            Log.w(TAG, "[addAccount] " + profile, e);
+            Toast.makeText(context, R.string.account_failed, Toast.LENGTH_LONG).show();
+            return;
+        }
+        sp.edit().putInt("account_seq", n + 1).apply();
+        String id = "a" + n;
+        accounts.put(newAccount(id, profile));
+        activeId = id;
+        saveAccounts();
+        restartForAccount();
+    }
+
+    //Signs the account out of this device and deletes its data. The signed in account stays.
+    private void removeAccount(String id) {
+        JSONObject a = findAccount(id);
+        if (a == null || id.equals(activeId)) return;
+        String profile = a.optString("profile", DEFAULT_PROFILE);
+        if (profilesSupported()) {
+            try {
+                ProfileStore store = ProfileStore.getInstance();
+                Profile p = store.getProfile(profile);
+                if (p != null) {
+                    p.getCookieManager().removeAllCookies(null);
+                    p.getCookieManager().flush();
+                    p.getWebStorage().deleteAllData();
+                }
+                if (!DEFAULT_PROFILE.equals(profile)) store.deleteProfile(profile);
+            } catch (RuntimeException e) {
+                Log.w(TAG, "[removeAccount] " + profile, e);
+            }
+        }
+        for (int i = 0; i < accounts.length(); i++) {
+            JSONObject item = accounts.optJSONObject(i);
+            if (item != null && item.optString("id").equals(id)) {
+                accounts.remove(i);
+                break;
+            }
+        }
+        saveAccounts();
     }
 
 }

@@ -112,10 +112,12 @@ final class AssetCache {
             }
             InputStream in = new FileInputStream(body);
             long now = System.currentTimeMillis();
-            //noinspection ResultOfMethodCallIgnored
-            body.setLastModified(now);  //least recently used files are trimmed first
-            //noinspection ResultOfMethodCallIgnored
-            meta.setLastModified(now);
+            if (now - body.lastModified() > 6L * 3600 * 1000) {  //least recently used files are trimmed first, touching every hit only costs launch time
+                //noinspection ResultOfMethodCallIgnored
+                body.setLastModified(now);
+                //noinspection ResultOfMethodCallIgnored
+                meta.setLastModified(now);
+            }
             Map<String, String> headers = new HashMap<>();
             for (String name : KEEP_RESPONSE_HEADERS) {
                 String value = p.getProperty("h." + name);
