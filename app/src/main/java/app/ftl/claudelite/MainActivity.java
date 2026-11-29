@@ -346,6 +346,11 @@ public class MainActivity extends Activity {
                     "URL.revokeObjectURL=function(u){setTimeout(function(){revoke.call(URL,u);},60000);};})();",
                     Collections.singleton(ORIGIN));
         }
+        //The page names a download only through the anchor's download attribute, which the WebView does not pass on for blob URLs
+        if (WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
+            WebViewCompat.addDocumentStartJavaScript(chatWebView, readAsset("download_names.js"),
+                    Collections.singleton(ORIGIN));
+        }
 
         //Camera, Photos and Files tiles tell which picker the next file chooser should open
         if (WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER)) {
@@ -1122,7 +1127,7 @@ public class MainActivity extends Activity {
                 ".then(function(r){return r.blob();})" +
                 ".then(function(b){" +
                 "var fr=new FileReader();" +
-                "fr.onload=function(){post({name:" + JSONObject.quote(filename == null ? "" : filename) +
+                "fr.onload=function(){post({name:(window.__clDlNames&&window.__clDlNames[" + JSONObject.quote(url) + "])||" + JSONObject.quote(filename == null ? "" : filename) +
                 ",type:b.type||" + JSONObject.quote(mimetype == null ? "" : mimetype) + ",data:fr.result});};" +
                 "fr.onerror=function(){post({error:String(fr.error)});};" +
                 "fr.readAsDataURL(b);})" +
