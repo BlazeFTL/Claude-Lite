@@ -163,6 +163,8 @@
   var sbAt = 0;
   var layerEl = null;
   var layerAt = 0;
+  var panelEl = null;
+  var panelAt = 0;
 
   function vis(e) {
     if (!e || !e.isConnected) return false;
@@ -238,6 +240,54 @@
     return null;
   }
 
+  function isFull(e) {
+    var r = e.getBoundingClientRect();
+    return r.width >= window.innerWidth * 0.95 && r.height >= window.innerHeight * 0.8;
+  }
+
+  function closeBtnIn(panel) {
+    var btns = panel.querySelectorAll('button,[role="button"]');
+    var labelled = null;
+    var right = null;
+    var rightEdge = -1;
+    for (var i = 0; i < btns.length; i++) {
+      var b = btns[i];
+      if (!vis(b) || hiddenTree(b)) continue;
+      var r = b.getBoundingClientRect();
+      if (r.top > 120 || r.width > 300) continue;
+      if (!labelled && r.width <= 72 && /close|dismiss/i.test(b.getAttribute('aria-label') || '')) labelled = b;
+      if (r.right > rightEdge) {
+        rightEdge = r.right;
+        right = b;
+      }
+    }
+    if (labelled) return labelled;
+    if (right && rightEdge >= window.innerWidth - 100 && !norm(right.textContent) && right.querySelector('svg')) return right;
+    return null;
+  }
+
+  function panelClose() {
+    if (!/^\/(chat|project|artifacts)\b/.test(location.pathname)) return null;
+    var btns = document.querySelectorAll('button,[role="button"]');
+    for (var i = 0; i < btns.length; i++) {
+      var b = btns[i];
+      if (!vis(b) || hiddenTree(b)) continue;
+      var r = b.getBoundingClientRect();
+      if (r.top > 120 || r.width > 72 || r.right < window.innerWidth - 100) continue;
+      var panel = null;
+      for (var p = b.parentElement; p && p !== document.body && p !== document.documentElement; p = p.parentElement) {
+        if (isFull(p)) {
+          panel = p;
+          break;
+        }
+      }
+      if (!panel || editorLike(panel) || panel.querySelector('a[href="/projects"],a[href="/recents"]')) continue;
+      var x = closeBtnIn(panel);
+      if (x) return x;
+    }
+    return null;
+  }
+
   //Returns 1 when something was closed, 0 when the app should go back or exit
   window.__clBack = function () {
     for (var i = 0; i < hooks.length; i++) {
@@ -247,13 +297,22 @@
     if (layer && !(layer === layerEl && Date.now() - layerAt < 1500)) {  //a layer that ignores Escape must not trap the button
       layerEl = layer;
       layerAt = Date.now();
-      esc();
+      var lx = isFull(layer) && !editorLike(layer) ? closeBtnIn(layer) : null;
+      if (lx) press(lx);
+      else esc();
       return 1;
     }
     var panel = sidebarPanel();
     if (panel && Date.now() - sbAt > 700) {  //a second press right after means the sidebar did not close, so leave
       sbAt = Date.now();
       closeSidebar(panel);
+      return 1;
+    }
+    var px = panelClose();
+    if (px && !(px === panelEl && Date.now() - panelAt < 1500)) {
+      panelEl = px;
+      panelAt = Date.now();
+      press(px);
       return 1;
     }
     return 0;
