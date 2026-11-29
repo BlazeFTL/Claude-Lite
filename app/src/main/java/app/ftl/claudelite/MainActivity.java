@@ -1217,8 +1217,7 @@ public class MainActivity extends Activity {
                     photo.delete();
                 }
             } else {
-                //Handles a single file and a multi selection (ClipData)
-                result = WebChromeClient.FileChooserParams.parseResult(resultCode, intent);
+                result = pickedUris(resultCode, intent);
             }
             mUploadMessage.onReceiveValue(result);
             mUploadMessage = null;
@@ -1226,6 +1225,42 @@ public class MainActivity extends Activity {
                 chatWebView.evaluateJavascript("window.__clChooserCancelled&&window.__clChooserCancelled()", null);
             }
         }
+    }
+
+    //parseResult() only reads Intent.getData(), which pickers leave empty for a multi selection, so read ClipData here
+    @SuppressWarnings("deprecation")
+    private static Uri[] pickedUris(int resultCode, Intent intent) {
+        if (resultCode != RESULT_OK || intent == null) return null;
+        java.util.LinkedHashSet<Uri> found = new java.util.LinkedHashSet<>();
+        ClipData clip = intent.getClipData();
+        if (clip != null) {
+            for (int i = 0; i < clip.getItemCount(); i++) {
+                ClipData.Item item = clip.getItemAt(i);
+                Uri uri = item.getUri();
+                if (uri == null && item.getIntent() != null) uri = item.getIntent().getData();
+                if (uri != null) found.add(uri);
+            }
+        }
+        if (found.isEmpty() && intent.getData() != null) found.add(intent.getData());
+        if (found.isEmpty()) {  //a few pickers return the selection as EXTRA_STREAM
+            try {
+                ArrayList<Uri> list = intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM);
+                if (list != null) {
+                    for (Uri uri : list) if (uri != null) found.add(uri);
+                }
+                if (found.isEmpty()) {
+                    Object one = intent.getParcelableExtra(Intent.EXTRA_STREAM);
+                    if (one instanceof Uri) found.add((Uri) one);
+                }
+            } catch (RuntimeException e) {
+                Log.w(TAG, "[pickedUris] EXTRA_STREAM unreadable", e);
+            }
+        }
+        if (found.isEmpty()) {
+            Uri[] parsed = WebChromeClient.FileChooserParams.parseResult(resultCode, intent);
+            return parsed != null && parsed.length > 0 ? parsed : null;
+        }
+        return found.toArray(new Uri[0]);
     }
 
     @Override
