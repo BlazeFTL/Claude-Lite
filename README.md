@@ -149,7 +149,7 @@ The first account is the one you were already signed in with. **Remove** (trash 
 
 ## Build
 
-GitHub Actions builds `Claude-Lite-v<version>.apk` on every push to `main`. Run the workflow manually with **release** enabled to publish a release.
+GitHub Actions builds `Claude-Lite-v<version>.apk` on every push to `main`. Run the workflow manually with **Make release** ticked to bump the version (`1.0.0` to `1.0.1` … `1.0.9`, then `1.1.0`, and so on), update `versionName` and `versionCode` in `app/build.gradle`, and publish the release.
 
 Local build:
 

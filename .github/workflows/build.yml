@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       release:
-        description: Publish a GitHub release
+        description: Make release (bump version, build, publish)
         type: boolean
         default: false
 
@@ -18,6 +18,28 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
+
+      - name: Bump version
+        if: github.event_name == 'workflow_dispatch' && inputs.release
+        run: |
+          [ "$GITHUB_REF" = "refs/heads/main" ] || { echo "Run the release from main"; exit 1; }
+          g=app/build.gradle
+          cur=$(sed -nE 's/^[[:space:]]*versionName[[:space:]]+"([0-9]+\.[0-9]+\.[0-9]+)".*/\1/p' "$g" | head -n1)
+          code=$(sed -nE 's/^[[:space:]]*versionCode[[:space:]]+([0-9]+).*/\1/p' "$g" | head -n1)
+          [ -n "$cur" ] && [ -n "$code" ] || { echo "Could not read versionName/versionCode"; exit 1; }
+          IFS=. read -r major minor patch <<< "$cur"
+          patch=$((patch + 1))
+          if [ "$patch" -gt 9 ]; then patch=0; minor=$((minor + 1)); fi
+          if [ "$minor" -gt 9 ]; then minor=0; major=$((major + 1)); fi
+          new="$major.$minor.$patch"
+          code=$((code + 1))
+          sed -i -E "s/^([[:space:]]*versionName[[:space:]]+\")[^\"]+(\")/\1$new\2/; s/^([[:space:]]*versionCode[[:space:]]+)[0-9]+/\1$code/" "$g"
+          echo "Version $cur -> $new (code $code)"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add "$g"
+          git commit -m "Bump version to v$new"
+          git push origin HEAD:main
 
       - name: Read version
         id: ver
@@ -59,8 +81,8 @@ jobs:
           VNAME: ${{ steps.ver.outputs.name }}
           APK: ${{ steps.ver.outputs.apk }}
         run: |
-          gh release delete "v$VNAME" --cleanup-tag --yes 2>/dev/null || true
           gh release create "v$VNAME" "out/$APK" \
+            --target "$(git rev-parse HEAD)" \
             --title "Claude-Lite v$VNAME" \
             --generate-notes \
             --latest
