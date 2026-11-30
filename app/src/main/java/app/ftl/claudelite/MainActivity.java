@@ -23,6 +23,7 @@ import android.app.DownloadManager;
 import android.content.ContentResolver;
 import android.content.ClipData;
 import android.content.ContentValues;
+import android.database.Cursor;
 import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageManager;
@@ -1169,12 +1170,27 @@ public class MainActivity extends Activity {
     @TargetApi(Build.VERSION_CODES.Q)
     private String saveToMediaStore(byte[] bytes, String filename, String mimetype) throws IOException {
         ContentResolver resolver = getContentResolver();
-        ContentValues values = new ContentValues();
-        values.put(MediaStore.Downloads.DISPLAY_NAME, filename);
-        values.put(MediaStore.Downloads.MIME_TYPE, mimetype.isEmpty() ? "application/octet-stream" : mimetype);
-        values.put(MediaStore.Downloads.IS_PENDING, 1);
-        Uri item = resolver.insert(MediaStore.Downloads.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY), values);
-        if (item == null) throw new IOException("MediaStore insert failed for " + filename);
+        Uri collection = MediaStore.Downloads.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY);
+        int dot = filename.lastIndexOf('.');
+        String base = dot > 0 ? filename.substring(0, dot) : filename;
+        String extension = dot > 0 ? filename.substring(dot) : "";
+        String name = filename;
+        Uri item = null;
+        for (int i = 1; i <= 200; i++) {
+            ContentValues values = new ContentValues();
+            values.put(MediaStore.Downloads.DISPLAY_NAME, name);
+            values.put(MediaStore.Downloads.MIME_TYPE, mimetype.isEmpty() ? "application/octet-stream" : mimetype);
+            values.put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS);
+            values.put(MediaStore.Downloads.IS_PENDING, 1);
+            item = resolver.insert(collection, values);
+            if (item == null) throw new IOException("MediaStore insert failed for " + name);
+            String actual = queryDisplayName(resolver, item);
+            if (actual == null || !actual.matches(Pattern.quote(name) + " \\(\\d+\\)")) break;
+            resolver.delete(item, null, null);
+            item = null;
+            name = base + " (" + i + ")" + extension;
+        }
+        if (item == null) throw new IOException("No free file name for " + filename);
         try (OutputStream out = resolver.openOutputStream(item)) {
             if (out == null) throw new IOException("Cannot open " + item);
             out.write(bytes);
@@ -1182,10 +1198,20 @@ public class MainActivity extends Activity {
             resolver.delete(item, null, null);
             throw e;
         }
-        values.clear();
-        values.put(MediaStore.Downloads.IS_PENDING, 0);
-        resolver.update(item, values, null, null);
-        return filename;
+        ContentValues done = new ContentValues();
+        done.put(MediaStore.Downloads.IS_PENDING, 0);
+        resolver.update(item, done, null, null);
+        String saved = queryDisplayName(resolver, item);
+        return saved != null ? saved : name;
+    }
+
+    @TargetApi(Build.VERSION_CODES.Q)
+    private static String queryDisplayName(ContentResolver resolver, Uri item) {
+        try (Cursor cursor = resolver.query(item, new String[]{MediaStore.MediaColumns.DISPLAY_NAME}, null, null, null)) {
+            if (cursor != null && cursor.moveToFirst()) return cursor.getString(0);
+        } catch (Exception ignored) {
+        }
+        return null;
     }
 
     private String saveToDownloadsDir(byte[] bytes, String filename, String mimetype) throws IOException {
