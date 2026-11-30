@@ -538,7 +538,32 @@
     return false;
   }
 
+  function closeStartupSidebar() {
+    var touched = false;
+    var tries = 0;
+    function stop(e) {
+      if (e.isTrusted) touched = true;
+    }
+    ['touchstart', 'pointerdown', 'mousedown', 'keydown'].forEach(function (n) {
+      window.addEventListener(n, stop, true);
+    });
+    var timer = setInterval(function () {
+      tries++;
+      if (touched || tries > 100) {
+        clearInterval(timer);
+        return;
+      }
+      try {
+        var panel = sidebarPanel();
+        if (!panel) return;
+        clearInterval(timer);
+        closeSidebar(panel);
+      } catch (e) {}
+    }, 150);
+  }
+
   function start() {
+    closeStartupSidebar();
     addStyle('cl-add-style', SHEET_CSS);
     try {
       new MutationObserver(function (recs) {
