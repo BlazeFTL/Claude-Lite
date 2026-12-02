@@ -133,6 +133,7 @@ public class MainActivity extends Activity {
     private View bootCover = null;
     private boolean coverSnapshot = false;  //the cover shows the last home screen, not the logo
     private boolean snapTaken = false;
+    private int captureTries = 0;
     private final Runnable coverTimeout = this::hideCover;
     private final Runnable shellReveal = this::hideCover;
     private static final String DEFAULT_PROFILE = "Default";
@@ -179,6 +180,13 @@ public class MainActivity extends Activity {
                 android.view.ViewGroup.LayoutParams.MATCH_PARENT, android.view.ViewGroup.LayoutParams.MATCH_PARENT));
         applyProfile(chatWebView);
         assetCache = new AssetCache(getApplicationContext());
+        File[] legacy = getCacheDir().listFiles((dir, name) -> name.startsWith("home_"));  //pictures from before the clean check
+        if (legacy != null) {
+            for (File f : legacy) {
+                //noinspection ResultOfMethodCallIgnored
+                f.delete();
+            }
+        }
         pageColor = savedBarColor();
         chatWebView.setBackgroundColor(pageColor);
         applySystemBars(pageColor, navFor(pageColor));
@@ -599,8 +607,13 @@ public class MainActivity extends Activity {
         hideCover();
         if (!snapTaken) {
             snapTaken = true;
+            captureTries = 0;
             barHandler.postDelayed(this::captureHome, 900);
         }
+    }
+
+    private void retryCapture() {
+        if (++captureTries < 6) barHandler.postDelayed(this::captureHome, 1500);
     }
 
     private static boolean isHome(Uri uri) {
@@ -610,7 +623,7 @@ public class MainActivity extends Activity {
 
     //One picture per account and light or dark page
     private File snapshotFile(int color) {
-        return new File(getCacheDir(), "home_" + activeId + (isLight(color) ? "_l" : "_d") + ".jpg");
+        return new File(getCacheDir(), "home2_" + activeId + (isLight(color) ? "_l" : "_d") + ".jpg");  //home2: older pictures may show an open sidebar
     }
 
     private Bitmap homeSnapshot() {
@@ -639,8 +652,23 @@ public class MainActivity extends Activity {
 
     //Right after the home screen is ready and still empty: keep a picture of it for the next launch
     private void captureHome() {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O || chatWebView == null || !chatWebView.isShown()
-                || popupView != null || bootCover != null || keyboardShown() || chatWebView.getProgress() < 100) return;
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O || chatWebView == null) return;
+        if (!chatWebView.isShown() || popupView != null || bootCover != null || keyboardShown()
+                || chatWebView.getProgress() < 100) {
+            retryCapture();
+            return;
+        }
+        String url = chatWebView.getUrl();
+        if (url == null || !isHome(Uri.parse(url))) return;
+        //Ask the page first: an open sidebar, sheet, menu or dialog must never become the launch picture
+        chatWebView.evaluateJavascript("(function(){try{return window.__clClean?window.__clClean():0}catch(e){return 0}})()", value -> {
+            if ("1".equals(value)) shootHome();
+            else retryCapture();
+        });
+    }
+
+    private void shootHome() {
+        if (chatWebView == null || !chatWebView.isShown() || popupView != null || bootCover != null || keyboardShown()) return;
         String url = chatWebView.getUrl();
         if (url == null || !isHome(Uri.parse(url))) return;
         int w = chatWebView.getWidth();

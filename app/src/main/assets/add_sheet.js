@@ -228,6 +228,29 @@
     else esc();
   }
 
+  //Every ancestor is drawn: not display:none, not hidden, not faded out
+  function drawn(e) {
+    for (var n = e; n && n !== document.documentElement; n = n.parentElement) {
+      var cs = getComputedStyle(n);
+      if (cs.display === 'none' || cs.visibility === 'hidden' || parseFloat(cs.opacity) < 0.05) return false;
+    }
+    return true;
+  }
+
+  //The sidebar's own close button while the sidebar is on screen, else null. The page marks this button itself,
+  //so it does not depend on how the sidebar is laid out. A closed sidebar rests off the left edge.
+  function sheetClose() {
+    var list = document.querySelectorAll('[data-phone-sheet-close]');
+    for (var i = 0; i < list.length; i++) {
+      var c = list[i];
+      var r = c.getBoundingClientRect();
+      if (r.width < 8 || r.height < 8) continue;
+      if (r.right < 8 || r.left > window.innerWidth - 8 || r.bottom < 8 || r.top > window.innerHeight - 8) continue;
+      if (drawn(c)) return c;
+    }
+    return null;
+  }
+
   //A menu, popover or dialog of the page that is open right now, apart from the sidebar
   function openLayer() {
     var list = document.querySelectorAll('[role="menu"],[role="dialog"],[role="alertdialog"],[role="listbox"]');
@@ -321,9 +344,25 @@
   //The app is back on screen: closes the sidebar when it is open. Returns 1 when it was.
   window.__clHome = function () {
     var panel = sidebarPanel();
-    if (!panel) return 0;
+    if (panel) {
+      sbAt = Date.now();
+      closeSidebar(panel);
+      return 1;
+    }
+    var x = sheetClose();
+    if (!x) return 0;
     sbAt = Date.now();
-    closeSidebar(panel);
+    press(x);
+    return 1;
+  };
+
+  //1 only while the page shows the plain home screen: no sidebar, sheet, menu or dialog on top of it.
+  //The app keeps a picture of the home screen for the next launch, and only a clean one may become that picture.
+  window.__clClean = function () {
+    if (sheetClose() || sidebarPanel() || openLayer()) return 0;
+    var ed = document.querySelector('div.ProseMirror[contenteditable="true"],[data-testid="chat-input"],#static-composer-input');
+    if (ed && hiddenTree(ed)) return 0;  //a dialog marks the page behind it inert
+    if (document.body && document.body.style.pointerEvents === 'none') return 0;
     return 1;
   };
 
@@ -547,28 +586,85 @@
     return false;
   }
 
+  //The sidebar must not be open when the app starts. The page can restore it after it has started, so this keeps watching
+  //for a while instead of closing once. It stays out of sight while it closes, and stops at the first touch.
+  var HOLD_ATTR = 'data-cl-sb-hold';
+  var WATCH_MS = 15000;
+
   function closeStartupSidebar() {
+    var t0 = Date.now();
     var touched = false;
-    var tries = 0;
+    var presses = 0;
+    var lastPress = 0;
+    var held = null;
+    var heldAt = 0;
+    var noHold = false;
+    var EVENTS = ['touchstart', 'pointerdown', 'mousedown', 'keydown'];
+
     function stop(e) {
       if (e.isTrusted) touched = true;
     }
-    ['touchstart', 'pointerdown', 'mousedown', 'keydown'].forEach(function (n) {
-      window.addEventListener(n, stop, true);
-    });
-    var timer = setInterval(function () {
-      tries++;
-      if (touched || tries > 100) {
-        clearInterval(timer);
+    EVENTS.forEach(function (n) { window.addEventListener(n, stop, true); });
+    whenRoot(function () { addStyle('cl-hold-style', '[' + HOLD_ATTR + ']{clip-path:inset(100%)!important}'); });
+
+    //The full width panel around the close button, found by size
+    function panelOf(c) {
+      for (var p = c.parentElement; p && p !== document.body && p !== document.documentElement; p = p.parentElement) {
+        if (editorLike(p)) return null;
+        var r = p.getBoundingClientRect();
+        if (r.width >= window.innerWidth * 0.6 && r.height >= window.innerHeight * 0.6) return p;
+      }
+      return null;
+    }
+
+    function hold(c) {
+      if (held || noHold) return;
+      var p = panelOf(c);
+      if (!p) return;
+      p.setAttribute(HOLD_ATTR, '');
+      held = p;
+      heldAt = Date.now();
+    }
+
+    function release() {
+      if (!held) return;
+      held.removeAttribute(HOLD_ATTR);
+      held = null;
+    }
+
+    function finish() {
+      release();
+      EVENTS.forEach(function (n) { window.removeEventListener(n, stop, true); });
+    }
+
+    function frame() {
+      var now = Date.now();
+      if (touched || now - t0 > WATCH_MS) {
+        finish();
         return;
       }
       try {
-        var panel = sidebarPanel();
-        if (!panel) return;
-        clearInterval(timer);
-        closeSidebar(panel);
-      } catch (e) {}
-    }, 150);
+        var c = sheetClose();
+        if (!c) {
+          if (held && now - heldAt > 250) release();  //shut: show the page again
+        } else {
+          hold(c);
+          if (held && now - heldAt > 1800) {  //it does not close: stop hiding it, the person must see what is going on
+            noHold = true;
+            release();
+          }
+          if (now - lastPress > 700 && presses < 8) {  //the page may not be listening yet, so press again until it closes
+            lastPress = now;
+            presses++;
+            press(c);
+          }
+        }
+      } catch (e) {
+        release();
+      }
+      requestAnimationFrame(frame);
+    }
+    requestAnimationFrame(frame);
   }
 
   function start() {
