@@ -94,6 +94,13 @@ public class MainActivity extends Activity {
     private final Context context = this;
     private static final String TAG = "ClaudeLite";
     private String urlToLoad = "https://claude.ai/new";
+    private static final String HOME_URL = "https://claude.ai/new";
+    private static final long AWAY_RESET_MS = 30_000;  //away longer than this: the app opens on the home page again (0 = every time)
+    private static final long AWAY_SIDEBAR_MS = 1500;  //away at all: an open sidebar is closed again
+    private long leftAt = 0;  //when the app left the screen, 0 when it came back from a file picker or a link and keeps its page
+    private boolean exitedByBack = false;  //left with the back button: the next open always starts on the home page
+    private boolean coverable = false;
+    private boolean clearHistoryPending = false;
     private static final String THEME_JS_OBJECT = "claudeLiteTheme";
     private static final String PREFS = "claude_lite";
     private AssetCache assetCache;
@@ -287,6 +294,10 @@ public class MainActivity extends Activity {
             @Override
             public void onPageFinished(WebView view, String url) {
                 super.onPageFinished(view, url);
+                if (clearHistoryPending && url != null && isHome(Uri.parse(url))) {
+                    clearHistoryPending = false;
+                    view.clearHistory();  //back from the home page leaves the app, it does not return to the old chat
+                }
                 scheduleBarSample();
                 if (focusPromptPending) {
                     focusPromptPending = false;
@@ -398,7 +409,7 @@ public class MainActivity extends Activity {
         }
 
         //Hides the page behind a cover until Claude has drawn its header and prompt box, so the app opens complete
-        boolean coverable = false;
+        coverable = false;
         if (WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER)
                 && WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
             WebViewCompat.addWebMessageListener(chatWebView, READY_JS_OBJECT, Collections.singleton(ORIGIN),
@@ -536,6 +547,7 @@ public class MainActivity extends Activity {
         cover.setBackgroundColor(pageColor);
         cover.setClickable(true);  //taps must not reach the page underneath
         Bitmap shot = isHome(Uri.parse(urlToLoad)) ? homeSnapshot() : null;
+        coverSnapshot = false;
         if (shot != null) {
             //The last home screen, so the app opens on what the page is about to show
             android.widget.ImageView view = new android.widget.ImageView(this);
@@ -694,6 +706,10 @@ public class MainActivity extends Activity {
         setIntent(intent);
         if (chatWebView == null) return;
         Uri target = viewTarget(intent);
+        if (target != null || isAssistIntent(intent)) {  //opened for a link or the prompt: not the home page reset
+            leftAt = 0;
+            exitedByBack = false;
+        }
         if (target != null) {
             closePopup();
             chatWebView.loadUrl(target.toString());
@@ -1051,6 +1067,50 @@ public class MainActivity extends Activity {
     }
 
     @Override
+    protected void onStop() {
+        leftAt = android.os.SystemClock.elapsedRealtime();
+        super.onStop();
+    }
+
+    //Back on screen after the app was out of sight: open on the home page, with the sidebar closed
+    @Override
+    protected void onRestart() {
+        super.onRestart();
+        if (leftAt == 0 || chatWebView == null) {
+            exitedByBack = false;
+            return;
+        }
+        long away = android.os.SystemClock.elapsedRealtime() - leftAt;
+        boolean reset = exitedByBack || away > AWAY_RESET_MS;
+        leftAt = 0;
+        exitedByBack = false;
+        if (reset) openHome();
+        else if (away > AWAY_SIDEBAR_MS) closeSidebarInPage(false);
+    }
+
+    private void openHome() {
+        closePopup();
+        String current = chatWebView.getUrl();
+        if (current != null && current.startsWith("https://claude.ai") && isHome(Uri.parse(current))) {
+            closeSidebarInPage(true);  //already on the home page: keep it and its prompt, close the sidebar
+            return;
+        }
+        urlToLoad = HOME_URL;
+        clearHistoryPending = true;
+        if (coverable && bootCover == null) showCover();
+        chatWebView.loadUrl(HOME_URL);
+    }
+
+    private void closeSidebarInPage(boolean onHome) {
+        if (onHome && coverable && bootCover == null) {
+            urlToLoad = HOME_URL;
+            showCover();  //the last home screen hides the sidebar while it slides shut
+            barHandler.postDelayed(this::hideCover, 450);
+        }
+        chatWebView.evaluateJavascript("(function(){try{return window.__clHome?window.__clHome():0}catch(e){return 0}})()", null);
+    }
+
+    @Override
     protected void onResume() {
         super.onResume();
         scheduleBarSample();
@@ -1107,6 +1167,7 @@ public class MainActivity extends Activity {
         if (chatWebView.canGoBack() && current != null && !current.equals("about:blank")) {
             chatWebView.goBack();
         } else {
+            exitedByBack = true;
             moveTaskToBack(true);  //keep the WebView alive, so the next open resumes instead of loading
         }
     }
@@ -1298,6 +1359,8 @@ public class MainActivity extends Activity {
     @Override
     protected void onActivityResult(int requestCode, int resultCode, Intent intent) {
         super.onActivityResult(requestCode, resultCode, intent);
+        leftAt = 0;  //back from a picker: the page waits for its result, so it stays as it is
+        exitedByBack = false;
         if (requestCode == FILE_CHOOSER_REQUEST_CODE || requestCode == CAMERA_REQUEST_CODE) {
             File photo = cameraFile;
             Uri photoUri = cameraUri;

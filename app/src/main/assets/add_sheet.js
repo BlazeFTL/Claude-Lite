@@ -318,6 +318,15 @@
     return 0;
   };
 
+  //The app is back on screen: closes the sidebar when it is open. Returns 1 when it was.
+  window.__clHome = function () {
+    var panel = sidebarPanel();
+    if (!panel) return 0;
+    sbAt = Date.now();
+    closeSidebar(panel);
+    return 1;
+  };
+
   //---- Add sheet gap: the page's hidden Close row must keep its 1px size, then one cheap check once the sheet rests
   var TIGHT = 14;
   var CAN_SHIFT = !!(window.CSS && typeof window.CSS.supports === 'function' && window.CSS.supports('translate', '0 1px'));
