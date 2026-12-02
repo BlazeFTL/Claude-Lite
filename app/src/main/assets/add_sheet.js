@@ -366,58 +366,17 @@
     return 1;
   };
 
-  //---- Add sheet gap: the page's hidden Close row must keep its 1px size, then one cheap check once the sheet rests
-  var TIGHT = 14;
-  var CAN_SHIFT = !!(window.CSS && typeof window.CSS.supports === 'function' && window.CSS.supports('translate', '0 1px'));
+  //---- Add sheet gap: fixed in the same pass that adds the tiles, before the first paint, so nothing moves after the slide-in
+  var SHEET_SEL = '[data-perf-overlay="composer_add_menu"][data-presentation="sheet"]';
 
-  function lastRow(menu) {
-    var items = menu.querySelectorAll('[role^="menuitem"]:not([data-cds-sheet-control])');
-    for (var i = items.length - 1; i >= 0; i--) {
-      if (shown(items[i])) return items[i];
-    }
-    return null;
-  }
-
-  function sheetRoot(menu) {
-    for (var p = menu; p && p !== document.body && p !== document.documentElement; p = p.parentElement) {
-      if (getComputedStyle(p).position === 'fixed') return p;
-    }
-    return null;
-  }
-
-  //The sheet: the outermost ancestor of the menu that is not the full screen layer
-  function sheetPanel(menu) {
-    var best = null;
-    for (var p = menu; p && p !== document.body && p !== document.documentElement; p = p.parentElement) {
-      var r = p.getBoundingClientRect();
-      if (r.height > window.innerHeight * 0.92) {
-        if (best) break;
-        continue;
-      }
-      if (r.height > 0 && r.width >= window.innerWidth * 0.8) best = p;
-    }
-    if (best) return best;
-    var root = sheetRoot(menu);
-    return root && root.getBoundingClientRect().height <= window.innerHeight * 0.92 ? root : null;
-  }
-
-  //Runs a few times at most, never per frame. Moves the sheet down only by space that is still left under the last row.
-  function fit(menu, n) {
-    if (!menu.isConnected || !CAN_SHIFT) return;
-    var panel = sheetPanel(menu);
-    var last = lastRow(menu);
-    if (!panel || !last) return;
-    var top = Math.round(panel.getBoundingClientRect().top);
-    if (menu.__clTop !== top) {  //still sliding in or growing, look again
-      menu.__clTop = top;
-      if (n < 8) setTimeout(fit, 100, menu, n + 1);
-      return;
-    }
-    var extra = window.innerHeight - last.getBoundingClientRect().bottom - TIGHT;
-    if (extra <= 8) return;
-    var off = (panel.__clOff || 0) + extra;
-    panel.__clOff = off;
-    panel.style.setProperty('translate', '0px ' + Math.min(off, window.innerHeight * 0.4) + 'px', 'important');
+  function tuneSheet(menu) {
+    var sheet = menu.closest(SHEET_SEL);
+    if (!sheet || sheet.__clTuned) return;
+    sheet.__clTuned = true;
+    sheet.style.setProperty('height', 'auto', 'important');
+    sheet.style.setProperty('max-height', 'min(92dvh, 760px)', 'important');
+    var scroll = sheet.querySelector('[data-cds-sheet-scroll]');
+    if (scroll) scroll.style.setProperty('padding-bottom', 'calc(12px + env(safe-area-inset-bottom, 0px))', 'important');
   }
 
   function arm() {
@@ -513,12 +472,7 @@
     //The hidden Close row stays untouched: a taller one stretches the sheet and leaves the gap under Memory
     var items = document.querySelectorAll('[data-cl-menu] [role^="menuitem"]:not([data-cl-item]):not([data-cds-sheet-control])');
     for (var j = 0; j < items.length; j++) items[j].setAttribute('data-cl-item', '');
-    for (var k = 0; k < live.length; k++) {
-      var m = live[k];
-      if (m.__clFit || !lastRow(m)) continue;
-      m.__clFit = true;
-      setTimeout(fit, 380, m, 0);
-    }
+    for (var k = 0; k < live.length; k++) tuneSheet(live[k]);
   }
 
   //Fallback when there is no hidden input: tap Choose files or photos on the sheet
