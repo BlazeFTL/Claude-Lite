@@ -314,7 +314,7 @@
   var toastTimer = 0;
   var clearTimer = 0;
   var pick = { on: false, min: false, target: null, trail: [], craft: null, matches: [], ok: false, prev: false };
-  var st = { mode: '', size: 0, seen: Date.now(), theme: '' };
+  var st = { mode: '', size: 0, seen: Date.now(), theme: '', css: '' };
 
   function toast(msg) {
     toastEl.textContent = msg;
@@ -880,20 +880,30 @@
   var BOX_SUB = 'all:initial;display:flex;flex:none;align-items:center;gap:4px;';
   var FLOAT_MS = 2500;  //how long without any header before the button floats over the page
 
-  //A slot counts once it is drawn on screen, even at zero width: a new slot is empty until a button docks in it
+  //A slot counts once it is drawn on screen, even at zero width: a new slot is empty until a button docks in it.
+  //The page hides an empty slot (display:none or visibility:hidden) and shows it again once a button is in it, so only the row around it has to be on screen.
   function usable(e) {
     if (!e || !e.isConnected) return false;
     var r = null;
     var rs = e.getClientRects();
     if (rs.length) {
       r = rs[0];
-    } else if (e.parentElement && getComputedStyle(e).display === 'contents') {
+    } else if (e.parentElement && (getComputedStyle(e).display === 'contents' || (e.id === SLOT_ID && !hasContent(e)))) {
       var pr = e.parentElement.getClientRects();
       if (pr.length) r = pr[0];
     }
     if (!r) return false;
     if (r.right < 0 || r.left > window.innerWidth || r.bottom < 0 || r.top > window.innerHeight) return false;
+    if (e.id === SLOT_ID && !hasContent(e)) return !!e.parentElement && seeable(e.parentElement);
     return getComputedStyle(e).visibility !== 'hidden';
+  }
+
+  //True when something other than the two header buttons is in the slot
+  function hasContent(e) {
+    for (var c = e.firstElementChild; c; c = c.nextElementSibling) {
+      if (c.id !== 'ftl-blocker-hdr' && c.id !== 'ftl-accounts-hdr') return true;
+    }
+    return !!e.textContent.trim();
   }
 
   //Stays in the slot it is in while that slot is on screen, so two copies of the header never make it jump
@@ -1052,12 +1062,52 @@
     }
   }
 
+  //Where a floating button may go without covering the page's own buttons
+  var FLOAT_TOP = 6;
+  var FLOAT_ROW2 = 56;
+  var FLOAT_GAP = 6;
+
+  function tappable(el) {
+    for (var n = el; n && n !== document.body && n !== document.documentElement; n = n.parentElement) {
+      var t = n.tagName;
+      if (t === 'BUTTON' || t === 'A' || t === 'INPUT' || t === 'SELECT' || t === 'TEXTAREA') return n;
+      var role = n.getAttribute ? n.getAttribute('role') : '';
+      if (role === 'button' || role === 'link' || role === 'tab' || role === 'menuitem' || role === 'switch' || role === 'checkbox') return n;
+    }
+    return null;
+  }
+
+  //x of the right end of the free space in the top row, left of the page's buttons. Our own buttons are looked through.
+  function freeEdge(need) {
+    var mine = [hdrHost, document.getElementById('ftl-accounts-hdr')];
+    mine.forEach(function (m) { if (m) m.style.setProperty('pointer-events', 'none', 'important'); });
+    var edge = window.innerWidth - 8;
+    try {
+      for (var guard = 0; guard < 8; guard++) {
+        var hit = null;
+        for (var x = edge; x > edge - need && x > 0 && !hit; x -= 6) hit = tappable(document.elementFromPoint(x, 24));
+        if (!hit) break;
+        var left = hit.getBoundingClientRect().left;
+        if (!(left < edge)) break;
+        edge = left - FLOAT_GAP;
+      }
+    } catch (e) {
+    } finally {
+      mine.forEach(function (m) { if (m) m.style.removeProperty('pointer-events'); });
+    }
+    return edge;
+  }
+
   function floating() {
     if (hdrHost.parentNode !== document.documentElement) document.documentElement.appendChild(hdrHost);
-    if (st.mode !== 'float') {
+    var edge = freeEdge(44);
+    var row2 = edge - 44 < 56;  //no room left of the page's buttons: sit in a row under them
+    var css = HDR_HOST + 'position:fixed;top:' + (row2 ? FLOAT_ROW2 : FLOAT_TOP) + 'px;right:' + (row2 ? 8 : Math.max(8, Math.round(window.innerWidth - edge))) + 'px;z-index:2147483646;--hs:40px;';
+    if (st.mode !== 'float' || st.css !== css) {
       st.mode = 'float';
       st.size = 0;
-      hdrHost.style.cssText = HDR_HOST + 'position:fixed;top:8px;right:8px;z-index:2147483646;--hs:40px;';
+      st.css = css;
+      hdrHost.style.cssText = css;
     }
   }
 

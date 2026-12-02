@@ -34,15 +34,21 @@ final class AssetCache {
     private static final String TAG = "AssetCache";
     private static final long MAX_TOTAL = 256L * 1024 * 1024;
     private static final long MAX_ENTRY = 24L * 1024 * 1024;
-    private static final long DEFAULT_TTL_MS = 7L * 24 * 3600 * 1000;
-    private static final long MAX_TTL_MS = 30L * 24 * 3600 * 1000;
+    private static final long DEFAULT_TTL_MS = 30L * 24 * 3600 * 1000;  //assets-proxy file names carry a content hash, so a stored file never goes stale
+    private static final long MAX_TTL_MS = 180L * 24 * 3600 * 1000;
     private static final long MIN_MAX_AGE_S = 3600;  //shorter lived files are not worth keeping
 
     private static final String[] CACHE_HOSTS = {"assets-proxy.anthropic.com", "assets.claude.ai"};
     private static final String[] BLOCK_HOSTS = {
             "segment.com", "segment.io", "datadoghq.com", "sentry.io",
             "googletagmanager.com", "google-analytics.com", "analytics.google.com",
-            "doubleclick.net", "googleadservices.com", "googlesyndication.com"};
+            "doubleclick.net", "googleadservices.com", "googlesyndication.com",
+            //Claude's own tracking script, and the ad pixels it fires
+            "s-cdn.anthropic.com", "facebook.net", "bat.bing.com", "alb.reddit.com", "px.ads.linkedin.com",
+            "snap.licdn.com", "analytics.tiktok.com", "static.ads-twitter.com"};
+    //Telemetry that Claude sends to its own origin, so a host list cannot see it. Nothing in the app waits for an answer.
+    private static final String[] BLOCK_PATHS_CLAUDE = {
+            "/api/v2/rum", "/api/event_logging/", "/edge-api/page-timings", "/edge-api/browser-reports"};
     private static final String[] SKIP_REQUEST_HEADERS = {
             "accept-encoding", "cookie", "range", "if-none-match", "if-modified-since", "if-range",
             "cache-control", "pragma", "host", "connection", "content-length", "x-requested-with"};
@@ -74,10 +80,9 @@ final class AssetCache {
     private WebResourceResponse handle(WebResourceRequest request) throws Exception {
         String host = request.getUrl().getHost();
         if (host == null) return null;
-        if (matches(host, BLOCK_HOSTS)) {
-            return new WebResourceResponse("text/plain", "utf-8", 204, "No Content",
-                    new HashMap<String, String>(), new ByteArrayInputStream(new byte[0]));
-        }
+        String path = request.getUrl().getPath();
+        if (path == null) path = "";
+        if (matches(host, BLOCK_HOSTS) || blockedPath(host, path)) return blocked(path);
         if (!"GET".equals(request.getMethod()) || !"https".equals(request.getUrl().getScheme())
                 || !matches(host, CACHE_HOSTS)) {
             return null;
@@ -94,6 +99,32 @@ final class AssetCache {
         WebResourceResponse hit = read(body, meta);
         if (hit != null) return hit;
         return download(url, headers, body, meta);
+    }
+
+    private static boolean blockedPath(String host, String path) {
+        if (host.equals("claude.ai")) {
+            for (String p : BLOCK_PATHS_CLAUDE) if (path.startsWith(p)) return true;
+            return false;
+        }
+        //The analytics frame Claude embeds, and the Facebook pixel beacon
+        if (host.equals("a.claude.ai")) return path.equals("/isolated-segment.html");
+        return (host.equals("facebook.com") || host.equals("www.facebook.com")) && path.startsWith("/tr");
+    }
+
+    private static WebResourceResponse blocked(String path) {
+        Map<String, String> none = new HashMap<>();
+        if (path.endsWith(".html")) {  //an empty page, so the frame ends quietly
+            return new WebResourceResponse("text/html", "utf-8", 200, "OK", none,
+                    new ByteArrayInputStream("<!doctype html><title></title>".getBytes(java.nio.charset.StandardCharsets.UTF_8)));
+        }
+        if (path.startsWith("/api/event_logging/")) {
+            return new WebResourceResponse("application/json", "utf-8", 200, "OK", none,
+                    new ByteArrayInputStream("{}".getBytes(java.nio.charset.StandardCharsets.UTF_8)));
+        }
+        if (path.startsWith("/api/v2/rum")) {
+            return new WebResourceResponse("text/plain", "utf-8", 202, "Accepted", none, new ByteArrayInputStream(new byte[0]));
+        }
+        return new WebResourceResponse("text/plain", "utf-8", 204, "No Content", none, new ByteArrayInputStream(new byte[0]));
     }
 
     private WebResourceResponse read(File body, File meta) {
@@ -171,53 +202,27 @@ final class AssetCache {
                     && c.getContentLength() <= MAX_ENTRY
                     && c.getHeaderField("Set-Cookie") == null;
 
+            InputStream stream = c.getInputStream();
+            handedOver = true;
             if (!storable) {
                 //Not worth keeping, stream it straight through
-                InputStream stream = c.getInputStream();
-                handedOver = true;
                 return response(mime, enc, headers, new Disconnecting(stream, c));
             }
 
-            File tmp = new File(dir, body.getName() + "." + Long.toHexString(System.nanoTime()) + ".tmp");
-            long size = 0;
-            try (InputStream in = c.getInputStream(); OutputStream out = new FileOutputStream(tmp)) {
-                byte[] buffer = new byte[16384];
-                int read;
-                while ((read = in.read(buffer)) > 0) {
-                    size += read;
-                    if (size > MAX_ENTRY) {
-                        //noinspection ResultOfMethodCallIgnored
-                        tmp.delete();
-                        return null;
-                    }
-                    out.write(buffer, 0, read);
-                }
-            } catch (IOException e) {
-                //noinspection ResultOfMethodCallIgnored
-                tmp.delete();
-                throw e;
-            }
-
+            //The page gets the first bytes while the file is still arriving; the copy on disk is finished once the last byte has been read
             long ttl = maxAge < 0 ? DEFAULT_TTL_MS : Math.min(MAX_TTL_MS, maxAge * 1000);
             Properties p = new Properties();
-            p.setProperty("exp", Long.toString(System.currentTimeMillis() + ttl));
             p.setProperty("mime", mime);
             if (enc != null) p.setProperty("enc", enc);
             for (Map.Entry<String, String> h : headers.entrySet()) p.setProperty("h." + h.getKey(), h.getValue());
-            File metaTmp = new File(dir, meta.getName() + "." + Long.toHexString(System.nanoTime()) + ".tmp");
-            try (OutputStream out = new FileOutputStream(metaTmp)) {
-                p.store(out, null);
+            File tmp = new File(dir, body.getName() + "." + Long.toHexString(System.nanoTime()) + ".tmp");
+            OutputStream out;
+            try {
+                out = new FileOutputStream(tmp);
+            } catch (IOException e) {
+                return response(mime, enc, headers, new Disconnecting(stream, c));
             }
-            //Body first: read() needs both files, so a half written entry is never served
-            if (!tmp.renameTo(body) || !metaTmp.renameTo(meta)) {
-                //noinspection ResultOfMethodCallIgnored
-                tmp.delete();
-                //noinspection ResultOfMethodCallIgnored
-                metaTmp.delete();
-                return null;
-            }
-            if (stores.incrementAndGet() % 20 == 0) trimAsync();
-            return response(mime, enc, headers, new FileInputStream(body));
+            return response(mime, enc, headers, new Tee(stream, c, out, tmp, body, meta, p, ttl));
         } finally {
             if (!handedOver) c.disconnect();
         }
@@ -309,6 +314,146 @@ final class AssetCache {
             total -= f.length();
             //noinspection ResultOfMethodCallIgnored
             f.delete();
+        }
+    }
+
+    /** Passes the download on to the page and keeps a copy on disk. The copy only counts once every byte has been read. */
+    private final class Tee extends FilterInputStream {
+        private final HttpURLConnection connection;
+        private final File tmp;
+        private final File body;
+        private final File meta;
+        private final Properties props;
+        private final long ttl;
+        private OutputStream out;
+        private long size;
+        private boolean finished;
+
+        Tee(InputStream in, HttpURLConnection connection, OutputStream out, File tmp, File body, File meta,
+            Properties props, long ttl) {
+            super(in);
+            this.connection = connection;
+            this.out = out;
+            this.tmp = tmp;
+            this.body = body;
+            this.meta = meta;
+            this.props = props;
+            this.ttl = ttl;
+        }
+
+        @Override
+        public int read() throws IOException {
+            int b;
+            try {
+                b = super.read();
+            } catch (IOException e) {
+                abort();
+                throw e;
+            }
+            if (b < 0) {
+                commit();
+            } else if (out != null) {
+                try {
+                    if (++size > MAX_ENTRY) abort();
+                    else out.write(b);
+                } catch (IOException e) {
+                    abort();
+                }
+            }
+            return b;
+        }
+
+        @Override
+        public int read(byte[] buffer, int offset, int length) throws IOException {
+            int n;
+            try {
+                n = super.read(buffer, offset, length);
+            } catch (IOException e) {
+                abort();
+                throw e;
+            }
+            if (n < 0) {
+                commit();
+            } else if (out != null && n > 0) {
+                try {
+                    size += n;
+                    if (size > MAX_ENTRY) abort();
+                    else out.write(buffer, offset, n);
+                } catch (IOException e) {
+                    abort();
+                }
+            }
+            return n;
+        }
+
+        @Override
+        public long skip(long n) throws IOException {
+            abort();  //a skipped part would leave a hole in the copy
+            return super.skip(n);
+        }
+
+        @Override
+        public boolean markSupported() {
+            return false;
+        }
+
+        @Override
+        public void close() throws IOException {
+            try {
+                abort();  //closed before the end: the copy is incomplete
+                super.close();
+            } finally {
+                connection.disconnect();
+            }
+        }
+
+        private void abort() {
+            if (finished) return;
+            finished = true;
+            closeOut();
+            //noinspection ResultOfMethodCallIgnored
+            tmp.delete();
+        }
+
+        private void closeOut() {
+            if (out == null) return;
+            try {
+                out.close();
+            } catch (IOException ignored) {
+            }
+            out = null;
+        }
+
+        private void commit() {
+            if (finished) return;
+            finished = true;
+            if (out == null) {
+                //noinspection ResultOfMethodCallIgnored
+                tmp.delete();
+                return;
+            }
+            try {
+                out.flush();
+                closeOut();
+                props.setProperty("exp", Long.toString(System.currentTimeMillis() + ttl));
+                File metaTmp = new File(dir, meta.getName() + "." + Long.toHexString(System.nanoTime()) + ".tmp");
+                try (OutputStream mo = new FileOutputStream(metaTmp)) {
+                    props.store(mo, null);
+                }
+                //Body first: read() needs both files, so a half written entry is never served
+                if (!tmp.renameTo(body) || !metaTmp.renameTo(meta)) {
+                    //noinspection ResultOfMethodCallIgnored
+                    tmp.delete();
+                    //noinspection ResultOfMethodCallIgnored
+                    metaTmp.delete();
+                    return;
+                }
+                if (stores.incrementAndGet() % 20 == 0) trimAsync();
+            } catch (IOException e) {
+                Log.w(TAG, "[commit] " + body.getName(), e);
+                //noinspection ResultOfMethodCallIgnored
+                tmp.delete();
+            }
         }
     }
 

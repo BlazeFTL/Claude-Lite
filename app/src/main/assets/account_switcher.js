@@ -61,6 +61,7 @@
   var mode = '';
   var size = 0;
   var seen = Date.now();
+  var floatCss = '';
   var delTimer = 0;
   var tries = 0;
   var lastTry = 0;
@@ -315,20 +316,30 @@
   var BOX_SUB = 'all:initial;display:flex;flex:none;align-items:center;gap:4px;';
   var FLOAT_MS = 2500;  //how long without any header before the button floats over the page
 
-  //A slot counts once it is drawn on screen, even at zero width: a new slot is empty until a button docks in it
+  //A slot counts once it is drawn on screen, even at zero width: a new slot is empty until a button docks in it.
+  //The page hides an empty slot (display:none or visibility:hidden) and shows it again once a button is in it, so only the row around it has to be on screen.
   function usable(e) {
     if (!e || !e.isConnected) return false;
     var r = null;
     var rs = e.getClientRects();
     if (rs.length) {
       r = rs[0];
-    } else if (e.parentElement && getComputedStyle(e).display === 'contents') {
+    } else if (e.parentElement && (getComputedStyle(e).display === 'contents' || (e.id === SLOT_ID && !hasContent(e)))) {
       var pr = e.parentElement.getClientRects();
       if (pr.length) r = pr[0];
     }
     if (!r) return false;
     if (r.right < 0 || r.left > window.innerWidth || r.bottom < 0 || r.top > window.innerHeight) return false;
+    if (e.id === SLOT_ID && !hasContent(e)) return !!e.parentElement && seeable(e.parentElement);
     return getComputedStyle(e).visibility !== 'hidden';
+  }
+
+  //True when something other than the two header buttons is in the slot
+  function hasContent(e) {
+    for (var c = e.firstElementChild; c; c = c.nextElementSibling) {
+      if (c.id !== 'ftl-blocker-hdr' && c.id !== 'ftl-accounts-hdr') return true;
+    }
+    return !!e.textContent.trim();
   }
 
   //Goes where the element blocker button is, then stays where it is, then takes the topmost slot
@@ -503,12 +514,63 @@
     refreshVisibility();
   }
 
+  var FLOAT_TOP = 6;
+  var FLOAT_ROW2 = 56;
+  var FLOAT_GAP = 6;
+
+  function tappable(el) {
+    for (var n = el; n && n !== document.body && n !== document.documentElement; n = n.parentElement) {
+      var t = n.tagName;
+      if (t === 'BUTTON' || t === 'A' || t === 'INPUT' || t === 'SELECT' || t === 'TEXTAREA') return n;
+      var role = n.getAttribute ? n.getAttribute('role') : '';
+      if (role === 'button' || role === 'link' || role === 'tab' || role === 'menuitem' || role === 'switch' || role === 'checkbox') return n;
+    }
+    return null;
+  }
+
+  //x of the right end of the free space in the top row, left of the page's buttons. Our own buttons are looked through.
+  function freeEdge(need) {
+    var mine = [pillHost, document.getElementById('ftl-blocker-hdr')];
+    mine.forEach(function (m) { if (m) m.style.setProperty('pointer-events', 'none', 'important'); });
+    var edge = window.innerWidth - 8;
+    try {
+      for (var guard = 0; guard < 8; guard++) {
+        var hit = null;
+        for (var x = edge; x > edge - need && x > 0 && !hit; x -= 6) hit = tappable(document.elementFromPoint(x, 24));
+        if (!hit) break;
+        var left = hit.getBoundingClientRect().left;
+        if (!(left < edge)) break;
+        edge = left - FLOAT_GAP;
+      }
+    } catch (e) {
+    } finally {
+      mine.forEach(function (m) { if (m) m.style.removeProperty('pointer-events'); });
+    }
+    return edge;
+  }
+
+  //Floats left of the element blocker button when that one floats too, else left of the page's own buttons
   function floating() {
     if (pillHost.parentNode !== document.documentElement) document.documentElement.appendChild(pillHost);
-    if (mode !== 'float') {
+    var b = document.getElementById('ftl-blocker-hdr');
+    var top;
+    var right;
+    if (b && b.parentNode === document.documentElement) {
+      var br = b.getBoundingClientRect();
+      top = Math.round(br.top);
+      right = Math.max(8, Math.round(window.innerWidth - br.left + FLOAT_GAP));
+    } else {
+      var edge = freeEdge(140);
+      var row2 = edge - 140 < 56;
+      top = row2 ? FLOAT_ROW2 : FLOAT_TOP;
+      right = row2 ? 8 : Math.max(8, Math.round(window.innerWidth - edge));
+    }
+    var css = PILL_HOST + 'position:fixed;top:' + top + 'px;right:' + right + 'px;z-index:2147483646;--hs:40px;';
+    if (mode !== 'float' || floatCss !== css) {
       mode = 'float';
       size = 0;
-      pillHost.style.cssText = PILL_HOST + 'position:fixed;top:8px;right:56px;z-index:2147483646;--hs:40px;';
+      floatCss = css;
+      pillHost.style.cssText = css;
     }
     refreshVisibility();
   }

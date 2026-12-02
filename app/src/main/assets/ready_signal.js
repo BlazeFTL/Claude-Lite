@@ -17,10 +17,12 @@
     return r.width > 0 && r.height > 0;
   }
 
+  //The page hides an empty slot until a button is in it, so an empty slot in a drawn row counts as the header being there
   function slotShown() {
     var l = document.querySelectorAll('[id="' + SLOT + '"]');
     for (var i = 0; i < l.length; i++) {
       if (shown(l[i])) return true;
+      if (!l[i].firstElementChild && shown(l[i].parentElement)) return true;
     }
     return false;
   }

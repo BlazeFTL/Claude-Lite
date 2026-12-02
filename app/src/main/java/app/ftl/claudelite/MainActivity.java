@@ -118,6 +118,7 @@ public class MainActivity extends Activity {
     private static final String ACCOUNT_JS_OBJECT = "claudeLiteAccounts";
     private static final String READY_JS_OBJECT = "claudeLiteReady";
     private static final String AWAKE_JS_OBJECT = "claudeLiteAwake";
+    private static final String HAPTIC_JS_OBJECT = "claudeLiteHaptic";
     private static final long AWAKE_MAX_MS = 150000;  //the page refreshes this while a reply streams, so a lost page cannot hold the screen on
     private final Runnable awakeExpire = () -> setKeepAwake(false);
     private static final long COVER_MAX_MS = 3500;  //never keep the page hidden longer than this
@@ -328,6 +329,7 @@ public class MainActivity extends Activity {
             request.setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED); //Notify client once download is completed!
             String filename = URLUtilCompat.getFilenameFromContentDisposition(contentDisposition);
             if (filename == null) filename = URLUtilCompat.guessFileName(url, contentDisposition, mimetype);  // only if getFilenameFromContentDisposition does not work and returns null
+            filename = freeDownloadName(filename);  //patch2.py taken: patch2(1).py
             request.setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, filename);
             Toast.makeText(this, getString(R.string.download) + "\n" + filename, Toast.LENGTH_SHORT).show();
             DownloadManager dm = (DownloadManager) getSystemService(DOWNLOAD_SERVICE);
@@ -410,6 +412,19 @@ public class MainActivity extends Activity {
             coverable = true;
         }
 
+        //Native feel: no tap flash, no text selection on buttons, a light tick on taps
+        if (WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER)
+                && WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
+            WebViewCompat.addWebMessageListener(chatWebView, HAPTIC_JS_OBJECT, Collections.singleton(ORIGIN),
+                    (view, message, sourceOrigin, isMainFrame, replyProxy) -> {
+                        if (isMainFrame && chatWebView != null) {
+                            chatWebView.performHapticFeedback(android.view.HapticFeedbackConstants.CLOCK_TICK);
+                        }
+                    });
+            WebViewCompat.addDocumentStartJavaScript(chatWebView, readAsset("native_feel.js"),
+                    Collections.singleton(ORIGIN));
+        }
+
         //Keeps the screen on while a reply streams. The page reports the stop button being shown.
         if (WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER)
                 && WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
@@ -434,6 +449,7 @@ public class MainActivity extends Activity {
         chatWebSettings.setAllowContentAccess(false);
         chatWebSettings.setAllowFileAccess(false);
         chatWebSettings.setBuiltInZoomControls(false);
+        chatWebSettings.setSupportZoom(false);  //no pinch or double tap zoom, like a native screen
         chatWebSettings.setDatabaseEnabled(false);
         chatWebSettings.setDisplayZoomControls(false);
         chatWebSettings.setSaveFormData(false);
@@ -1167,14 +1183,65 @@ public class MainActivity extends Activity {
         return name;
     }
 
+    //---- Download names: a taken name gets a number before the extension, patch2.py -> patch2(1).py
+
+    private static String[] splitName(String filename) {
+        String lower = filename.toLowerCase(Locale.ROOT);
+        for (String two : new String[]{".tar.gz", ".tar.bz2", ".tar.xz", ".tar.zst"}) {
+            if (lower.endsWith(two) && filename.length() > two.length()) {
+                int at = filename.length() - two.length();
+                return new String[]{filename.substring(0, at), filename.substring(at)};
+            }
+        }
+        int dot = filename.lastIndexOf('.');
+        return dot > 0 ? new String[]{filename.substring(0, dot), filename.substring(dot)} : new String[]{filename, ""};
+    }
+
+    private static String numberedName(String filename, int n) {
+        String[] part = splitName(filename);
+        return part[0] + "(" + n + ")" + part[1];
+    }
+
+    //The first name that is free in Downloads: the file name itself, then name(1).ext, name(2).ext
+    private String freeDownloadName(String filename) {
+        String name = filename;
+        for (int i = 1; i <= 500 && downloadNameTaken(name); i++) name = numberedName(filename, i);
+        return name;
+    }
+
+    private boolean downloadNameTaken(String name) {
+        try {
+            File dir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS);
+            if (new File(dir, name).exists()) return true;
+        } catch (RuntimeException ignored) {
+        }
+        return Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && mediaStoreHasDownload(name);
+    }
+
+    @TargetApi(Build.VERSION_CODES.Q)
+    private boolean mediaStoreHasDownload(String name) {
+        Uri collection = MediaStore.Downloads.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY);
+        try (Cursor cursor = getContentResolver().query(collection, new String[]{MediaStore.MediaColumns._ID},
+                MediaStore.MediaColumns.DISPLAY_NAME + "=? AND " + MediaStore.MediaColumns.RELATIVE_PATH + "=?",
+                new String[]{name, Environment.DIRECTORY_DOWNLOADS + "/"}, null)) {
+            return cursor != null && cursor.moveToFirst();
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    //MediaStore renames a clash itself, to "name.ext (1)" when the type does not fit the extension, else to "name (1).ext"
+    private static boolean renamedByProvider(String actual, String name) {
+        String[] part = splitName(name);
+        return actual.matches(Pattern.quote(name) + " \\(\\d+\\)")
+                || actual.matches(Pattern.quote(part[0]) + " \\(\\d+\\)" + Pattern.quote(part[1]));
+    }
+
     @TargetApi(Build.VERSION_CODES.Q)
     private String saveToMediaStore(byte[] bytes, String filename, String mimetype) throws IOException {
         ContentResolver resolver = getContentResolver();
         Uri collection = MediaStore.Downloads.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY);
-        int dot = filename.lastIndexOf('.');
-        String base = dot > 0 ? filename.substring(0, dot) : filename;
-        String extension = dot > 0 ? filename.substring(dot) : "";
-        String name = filename;
+        String name = freeDownloadName(filename);
         Uri item = null;
         for (int i = 1; i <= 200; i++) {
             ContentValues values = new ContentValues();
@@ -1185,10 +1252,11 @@ public class MainActivity extends Activity {
             item = resolver.insert(collection, values);
             if (item == null) throw new IOException("MediaStore insert failed for " + name);
             String actual = queryDisplayName(resolver, item);
-            if (actual == null || !actual.matches(Pattern.quote(name) + " \\(\\d+\\)")) break;
+            if (actual == null || !renamedByProvider(actual, name)) break;
+            //A file with this name exists that the app cannot see: try the next number instead of keeping the provider's name
             resolver.delete(item, null, null);
             item = null;
-            name = base + " (" + i + ")" + extension;
+            name = numberedName(filename, i);
         }
         if (item == null) throw new IOException("No free file name for " + filename);
         try (OutputStream out = resolver.openOutputStream(item)) {
@@ -1217,11 +1285,8 @@ public class MainActivity extends Activity {
     private String saveToDownloadsDir(byte[] bytes, String filename, String mimetype) throws IOException {
         File dir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS);
         if (!dir.isDirectory() && !dir.mkdirs()) throw new IOException("Cannot create " + dir);
-        int dot = filename.lastIndexOf('.');
-        String base = dot > 0 ? filename.substring(0, dot) : filename;
-        String extension = dot > 0 ? filename.substring(dot) : "";
         File file = new File(dir, filename);
-        for (int i = 1; file.exists(); i++) file = new File(dir, base + " (" + i + ")" + extension);  //do not overwrite
+        for (int i = 1; file.exists() && i <= 500; i++) file = new File(dir, numberedName(filename, i));  //do not overwrite
         try (FileOutputStream out = new FileOutputStream(file)) {
             out.write(bytes);
         }
@@ -1313,7 +1378,7 @@ public class MainActivity extends Activity {
                 request.addRequestHeader("Accept-Language", "en-US,en;q=0.9");
                 request.addRequestHeader("Referer", url);
                 request.setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED); //Notify client once download is completed!
-                String filename = URLUtil.guessFileName(url, null, "image/jpeg");
+                String filename = freeDownloadName(URLUtil.guessFileName(url, null, "image/jpeg"));
                 request.setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, filename);
                 Toast.makeText(this, getString(R.string.download) + "\n" + filename, Toast.LENGTH_SHORT).show();
                 DownloadManager dm = (DownloadManager) getSystemService(DOWNLOAD_SERVICE);
