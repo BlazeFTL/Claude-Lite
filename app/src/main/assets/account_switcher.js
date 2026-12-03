@@ -528,6 +528,29 @@
     return null;
   }
 
+  //Page buttons in the top row, found by position so an open sheet or menu covering the page cannot hide them (the incognito ghost sits at the right end)
+  function clearPageButtons(edge, need) {
+    var els = document.querySelectorAll('header a, header button, [role="toolbar"] a, [role="toolbar"] button');
+    for (var guard = 0; guard < 8; guard++) {
+      var moved = false;
+      for (var i = 0; i < els.length; i++) {
+        var r = els[i].getBoundingClientRect();
+        if (r.width < 8 || r.height < 8 || r.top > 72 || r.bottom < 0) continue;
+        if (r.right > edge - need && r.left < edge && r.left > 0) {
+          edge = r.left - FLOAT_GAP;
+          moved = true;
+        }
+      }
+      if (!moved) break;
+    }
+    return edge;
+  }
+
+  //A menu or sheet is open: the page header is covered, so the buttons stay put instead of floating over it
+  function overlayOpen() {
+    return !!document.querySelector('[data-presentation="sheet"],[role="menu"]');
+  }
+
   //x of the right end of the free space in the top row, left of the page's buttons. Our own buttons are looked through.
   function freeEdge(need) {
     var mine = [pillHost, document.getElementById('ftl-blocker-hdr')];
@@ -542,6 +565,7 @@
         if (!(left < edge)) break;
         edge = left - FLOAT_GAP;
       }
+      edge = clearPageButtons(edge, need);
     } catch (e) {
     } finally {
       mine.forEach(function (m) { if (m) m.style.removeProperty('pointer-events'); });
@@ -626,8 +650,9 @@
     if (sheetHost && !sheetHost.isConnected && document.documentElement) document.documentElement.appendChild(sheetHost);
     if (mode !== 'nav' && mode !== 'sb' && !sbRow() && inPlace() && stillShown() && ticks % 10) {
       seen = Date.now();
-    } else if (!place() && Date.now() - seen > FLOAT_MS) {
-      floating();
+    } else if (!place()) {
+      if (overlayOpen()) seen = Date.now();
+      else if (Date.now() - seen > FLOAT_MS) floating();
     }
     updatePill();
     refreshVisibility();
