@@ -95,7 +95,8 @@ public class MainActivity extends Activity {
     private static final String TAG = "ClaudeLite";
     private String urlToLoad = "https://claude.ai/new";
     private static final String HOME_URL = "https://claude.ai/new";
-    private static final long AWAY_RESET_MS = 30_000;  //away longer than this: the app opens on the home page again (0 = every time)
+    private static final String LAST_CHAT = "last_chat_";  //per account: the chat that was open when the app left the screen
+    private static boolean forceHome = false;  //an account switch starts on the home page, a crash or kill restore returns to the chat
     private static final long AWAY_SIDEBAR_MS = 1500;  //away at all: an open sidebar is closed again
     private long leftAt = 0;  //when the app left the screen, 0 when it came back from a file picker or a link and keeps its page
     private boolean exitedByBack = false;  //left with the back button: the next open always starts on the home page
@@ -328,7 +329,7 @@ public class MainActivity extends Activity {
             @Override
             public boolean onRenderProcessGone(WebView view, android.webkit.RenderProcessGoneDetail detail) {
                 Log.w(TAG, "[onRenderProcessGone] crashed=" + detail.didCrash());
-                if (view == chatWebView) barHandler.post(() -> { if (!isFinishing()) restartForAccount(); });
+                if (view == chatWebView) barHandler.post(() -> { if (!isFinishing()) restartKeepingPage(); });
                 return true;
             }
         });
@@ -479,7 +480,13 @@ public class MainActivity extends Activity {
 
         //Load Claude
         Uri start = viewTarget(getIntent());
-        if (start != null) urlToLoad = start.toString();
+        if (start != null) {
+            urlToLoad = start.toString();
+        } else if (savedInstanceState != null && !forceHome) {  //Android killed the app or its renderer in the background: back to the open chat
+            String last = lastChat();
+            if (last != null) urlToLoad = last;
+        }
+        forceHome = false;
         focusPromptPending = isAssistIntent(getIntent());
         if (coverable && coversPage(Uri.parse(urlToLoad))) showCover();
         chatWebView.loadUrl(urlToLoad);
@@ -1097,10 +1104,28 @@ public class MainActivity extends Activity {
     @Override
     protected void onStop() {
         leftAt = android.os.SystemClock.elapsedRealtime();
+        saveLastChat();
         super.onStop();
     }
 
-    //Back on screen after the app was out of sight: open on the home page, with the sidebar closed
+    private void saveLastChat() {
+        if (chatWebView == null) return;
+        String u = chatWebView.getUrl();
+        if (u == null) return;
+        boolean chat = u.startsWith("https://claude.ai/chat/") && u.length() > "https://claude.ai/chat/".length();
+        android.content.SharedPreferences.Editor e = getSharedPreferences(PREFS, MODE_PRIVATE).edit();
+        if (chat) e.putString(LAST_CHAT + activeId, u);
+        else e.remove(LAST_CHAT + activeId);
+        e.apply();
+    }
+
+    private String lastChat() {
+        String u = getSharedPreferences(PREFS, MODE_PRIVATE).getString(LAST_CHAT + activeId, null);
+        return u != null && u.startsWith("https://claude.ai/chat/") ? u : null;
+    }
+
+    //Back on screen after the app was out of sight: the page stays as it was, with the sidebar closed.
+    //Only leaving with the back button makes the next open start on the home page.
     @Override
     protected void onRestart() {
         super.onRestart();
@@ -1109,7 +1134,7 @@ public class MainActivity extends Activity {
             return;
         }
         long away = android.os.SystemClock.elapsedRealtime() - leftAt;
-        boolean reset = exitedByBack || away > AWAY_RESET_MS;
+        boolean reset = exitedByBack;
         leftAt = 0;
         exitedByBack = false;
         if (reset) openHome();
@@ -1733,6 +1758,16 @@ public class MainActivity extends Activity {
 
     //A new WebView gets the other profile, so the activity starts over
     private void restartForAccount() {
+        restart(true);
+    }
+
+    private void restartKeepingPage() {
+        restart(false);
+    }
+
+    private void restart(boolean home) {
+        if (home) forceHome = true;
+        else saveLastChat();
         if (chatCookieManager != null) chatCookieManager.flush();
         setIntent(new Intent(Intent.ACTION_MAIN));  //do not replay a sign-in link in the other account
         focusPromptPending = false;
