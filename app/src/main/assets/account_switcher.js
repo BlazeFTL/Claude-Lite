@@ -310,6 +310,11 @@
   }
 
   var SLOT_ID = 'dframe-header-actions-slot';
+  var SLOT_SEL = '[id="' + SLOT_ID + '"],[data-header-place]';  //chat pages have no actions slot: their header has an empty box left of Files and Share
+
+  function isSlot(e) {
+    return !!e && (e.id === SLOT_ID || (!!e.hasAttribute && e.hasAttribute('data-header-place')));
+  }
   var NAV_BOX = 'ftl-nav-dock';
   var NAV_SUB = 'ftl-nav-sub';
   var BOX_IN = 'all:initial;display:flex;flex:0 1 128px;align-items:center;gap:4px;min-width:80px;margin-right:-12px;overflow:hidden;contain:inline-size;';  //contain: the page row shrinks the box instead of running past the screen
@@ -324,13 +329,13 @@
     var rs = e.getClientRects();
     if (rs.length) {
       r = rs[0];
-    } else if (e.parentElement && (getComputedStyle(e).display === 'contents' || (e.id === SLOT_ID && !hasContent(e)))) {
+    } else if (e.parentElement && (getComputedStyle(e).display === 'contents' || (isSlot(e) && !hasContent(e)))) {
       var pr = e.parentElement.getClientRects();
       if (pr.length) r = pr[0];
     }
     if (!r) return false;
     if (r.right < 0 || r.left > window.innerWidth || r.bottom < 0 || r.top > window.innerHeight) return false;
-    if (e.id === SLOT_ID && !hasContent(e)) return !!e.parentElement && seeable(e.parentElement);
+    if (isSlot(e) && !hasContent(e)) return !!e.parentElement && seeable(e.parentElement);
     return getComputedStyle(e).visibility !== 'hidden';
   }
 
@@ -344,9 +349,9 @@
 
   //Goes where the element blocker button is, then stays where it is, then takes the topmost slot
   function findSlot() {
-    var l = document.querySelectorAll('[id="' + SLOT_ID + '"]');
+    var l = document.querySelectorAll(SLOT_SEL);
     var a = document.getElementById('ftl-blocker-hdr');
-    var near = a && a.parentNode && a.parentNode.id === SLOT_ID ? a.parentNode : null;
+    var near = a && a.parentNode && isSlot(a.parentNode) ? a.parentNode : null;
     var cur = pillHost ? pillHost.parentNode : null;
     var hit = null;
     var keep = null;
@@ -358,7 +363,7 @@
       if (e === near) hit = e;
       if (e === cur) keep = e;
       var r = e.getBoundingClientRect();
-      var score = r.top + (r.width > 0 ? 0 : 100000);
+      var score = r.top + (r.width > 0 ? 0 : 100000) + (e.id === SLOT_ID ? 0 : 1000);
       if (score < bestScore) {
         bestScore = score;
         best = e;
@@ -378,6 +383,7 @@
 
   function slotSize(slot) {
     var b = slot.querySelector('button');
+    if (!b && slot.id !== SLOT_ID && slot.parentElement) b = slot.parentElement.querySelector('[data-action="files"],[data-action="share"]');
     var h = b ? b.getBoundingClientRect().height : slot.getBoundingClientRect().height;
     return Math.max(28, Math.min(40, Math.round(h || 32)));
   }
@@ -630,7 +636,7 @@
     if (mode === 'dock') {
       var anchor = document.getElementById('ftl-blocker-hdr');
       var after = anchor && anchor.parentNode === p;
-      return p.id === SLOT_ID && (!after || pillHost.previousSibling === anchor);
+      return isSlot(p) && (!after || pillHost.previousSibling === anchor);
     }
     if (mode === 'nav') return p.id === NAV_BOX && !!p.parentNode && (p.parentNode.id === NAV_SUB || p.parentNode.firstElementChild === p);
     return false;
