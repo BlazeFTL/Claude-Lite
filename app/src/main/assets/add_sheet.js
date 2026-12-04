@@ -358,8 +358,11 @@
 
   //1 only while the page shows the plain home screen: no sidebar, sheet, menu or dialog on top of it.
   //The app keeps a picture of the home screen for the next launch, and only a clean one may become that picture.
+  var LIMIT_RE = /usage limit|limit (reached|resets?|will reset)|(hit|reached) (your|the) .{0,30}limit|resets? (at|in) \d|come back (at|in|after|later)|out of (free )?(messages|usage)/i;
+
   window.__clClean = function () {
     if (sheetClose() || sidebarPanel() || openLayer()) return 0;
+    try { if (LIMIT_RE.test((document.body && document.body.innerText) || '')) return 0; } catch (e) {}  //a usage limit notice must never become the launch picture
     var ed = document.querySelector('div.ProseMirror[contenteditable="true"],[data-testid="chat-input"],#static-composer-input');
     if (ed && hiddenTree(ed)) return 0;  //a dialog marks the page behind it inert
     if (document.body && document.body.style.pointerEvents === 'none') return 0;

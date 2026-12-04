@@ -98,6 +98,7 @@ public class MainActivity extends Activity {
     private static final String LAST_CHAT = "last_chat_";  //per account: the chat that was open when the app left the screen
     private static boolean forceHome = false;  //an account switch starts on the home page, a crash or kill restore returns to the chat
     private static final long AWAY_SIDEBAR_MS = 1500;  //away at all: an open sidebar is closed again
+    private static final long STALE_MS = 10L * 60 * 1000;  //away this long: the kept page can show old state (usage limit notice, reset time), so it loads again
     private long leftAt = 0;  //when the app left the screen, 0 when it came back from a file picker or a link and keeps its page
     private boolean exitedByBack = false;  //left with the back button: the next open always starts on the home page
     private boolean coverable = false;
@@ -181,7 +182,7 @@ public class MainActivity extends Activity {
                 android.view.ViewGroup.LayoutParams.MATCH_PARENT, android.view.ViewGroup.LayoutParams.MATCH_PARENT));
         applyProfile(chatWebView);
         assetCache = new AssetCache(getApplicationContext());
-        File[] legacy = getCacheDir().listFiles((dir, name) -> name.startsWith("home_"));  //pictures from before the clean check
+        File[] legacy = getCacheDir().listFiles((dir, name) -> name.startsWith("home") && !name.startsWith("home3_"));  //older pictures may show a usage limit notice
         if (legacy != null) {
             for (File f : legacy) {
                 //noinspection ResultOfMethodCallIgnored
@@ -630,7 +631,7 @@ public class MainActivity extends Activity {
 
     //One picture per account and light or dark page
     private File snapshotFile(int color) {
-        return new File(getCacheDir(), "home2_" + activeId + (isLight(color) ? "_l" : "_d") + ".jpg");  //home2: older pictures may show an open sidebar
+        return new File(getCacheDir(), "home3_" + activeId + (isLight(color) ? "_l" : "_d") + ".jpg");  //home3: older pictures may show an open sidebar or a usage limit notice
     }
 
     private Bitmap homeSnapshot() {
@@ -740,6 +741,7 @@ public class MainActivity extends Activity {
         super.onNewIntent(intent);
         setIntent(intent);
         if (chatWebView == null) return;
+        boolean stale = leftAt != 0 && android.os.SystemClock.elapsedRealtime() - leftAt > STALE_MS;
         Uri target = viewTarget(intent);
         if (target != null || isAssistIntent(intent)) {  //opened for a link or the prompt: not the home page reset
             leftAt = 0;
@@ -749,7 +751,12 @@ public class MainActivity extends Activity {
             closePopup();
             chatWebView.loadUrl(target.toString());
         } else if (isAssistIntent(intent)) {
-            focusPrompt();
+            if (stale) {
+                focusPromptPending = true;
+                loadFresh(true);
+            } else {
+                focusPrompt();
+            }
         }
     }
 
@@ -1137,8 +1144,32 @@ public class MainActivity extends Activity {
         boolean reset = exitedByBack;
         leftAt = 0;
         exitedByBack = false;
-        if (reset) openHome();
+        if (away > STALE_MS) loadFresh(reset);
+        else if (reset) openHome();
         else if (away > AWAY_SIDEBAR_MS) closeSidebarInPage(false);
+    }
+
+    //Away for a long time: the page in memory is old, so it is loaded again from Claude
+    private void loadFresh(boolean home) {
+        closePopup();
+        String current = chatWebView.getUrl();
+        boolean claude = current != null && current.startsWith(ORIGIN);
+        if (home || (claude && isHome(Uri.parse(current)))) {
+            urlToLoad = HOME_URL;
+            clearHistoryPending = true;
+            if (coverable && bootCover == null) showCover();
+            chatWebView.loadUrl(HOME_URL);
+            return;
+        }
+        if (!claude) return;  //sign-in on another site: leave it alone
+        Uri uri = Uri.parse(current);
+        String path = uri.getPath() == null ? "" : uri.getPath();
+        for (String p : new String[]{"/login", "/logout", "/magic-link", "/sso", "/oauth", "/onboarding", "/setup-"}) {
+            if (path.startsWith(p)) return;  //one time links must not be replayed
+        }
+        urlToLoad = current;
+        if (coverable && bootCover == null && coversPage(uri)) showCover();
+        chatWebView.reload();
     }
 
     private void openHome() {
