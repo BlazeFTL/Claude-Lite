@@ -26,6 +26,9 @@
     '[data-cl-item]>:first-child:not(svg):not(.truncate):not(.flex-1){display:inline-flex!important;align-items:center!important;justify-content:center!important;width:36px!important;height:36px!important;border-radius:50%!important;background:rgba(128,128,128,.16)!important;flex:none!important}',
     '[data-cl-item]>:first-child:not(svg):not(.truncate):not(.flex-1) svg{width:20px!important;height:20px!important}',
     '[data-cl-item]>svg:last-child:not(:first-child){width:20px!important;height:20px!important}',
+    //Web search and Memory rows keep the page's own layout (icon, label, check). Only size and spacing are matched to the other rows.
+    '[data-cl-chk]{min-height:54px!important;padding-top:8px!important;padding-bottom:8px!important;padding-left:14px!important;padding-right:14px!important;border-radius:14px!important}',
+    '[data-cl-chk] .truncate{font-size:17px!important;line-height:1.3!important}',
     '.cl-tiles{display:flex;gap:10px;width:100%;padding:6px 10px 12px;box-sizing:border-box}',
     '.cl-tile{flex:1 1 0;min-width:0;display:flex;flex-direction:column;align-items:center;gap:8px;padding:16px 6px 12px;border:0;border-radius:18px;background:rgba(128,128,128,.12);color:inherit;font:inherit;font-size:16px;line-height:1.2;cursor:pointer;touch-action:manipulation;-webkit-tap-highlight-color:transparent}',
     '.cl-tile:active{background:rgba(128,128,128,.26)}',
@@ -473,8 +476,11 @@
     var live = document.querySelectorAll('[data-cl-menu]');
     if (!live.length) return;
     //The hidden Close row stays untouched: a taller one stretches the sheet and leaves the gap under Memory
-    var items = document.querySelectorAll('[data-cl-menu] [role^="menuitem"]:not([data-cl-item]):not([data-cds-sheet-control])');
-    for (var j = 0; j < items.length; j++) items[j].setAttribute('data-cl-item', '');
+    var items = document.querySelectorAll('[data-cl-menu] [role^="menuitem"]:not([data-cl-item]):not([data-cl-chk]):not([data-cds-sheet-control])');
+    for (var j = 0; j < items.length; j++) {
+      //Checkbox rows put their icon beside a label line, so the circle icon rules break them: they get their own marker
+      items[j].setAttribute(items[j].getAttribute('role') === 'menuitemcheckbox' ? 'data-cl-chk' : 'data-cl-item', '');
+    }
     for (var k = 0; k < live.length; k++) tuneSheet(live[k]);
   }
 
