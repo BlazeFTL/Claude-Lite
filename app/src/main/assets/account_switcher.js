@@ -49,10 +49,12 @@
     ':host{all:initial}',
     '*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}',
     'button{font:inherit;color:inherit;border:0;background:none;padding:0;margin:0;cursor:pointer;touch-action:manipulation}',
-    '.pill{display:flex;align-items:center;gap:6px;height:var(--hs,32px);max-width:132px;min-width:0;padding:0 10px 0 4px;border-radius:999px;background:rgba(128,128,128,.14);color:var(--cds-text-secondary,#6b7280);font:500 13px/1 var(--cds-font-sans,system-ui,-apple-system,Roboto,sans-serif)}',
+    '.pill{display:flex;align-items:center;gap:6px;height:var(--hs,32px);max-width:var(--pw,132px);min-width:0;padding:0 10px 0 4px;border-radius:999px;background:rgba(128,128,128,.14);color:var(--cds-text-secondary,#6b7280);font:500 13px/1 var(--cds-font-sans,system-ui,-apple-system,Roboto,sans-serif)}',
     '.pill:active{background:rgba(128,128,128,.28)}',
     '.av{width:24px;height:24px;flex:none;border-radius:50%;background:var(--cds-text-secondary,#6b7280);color:var(--cds-surface-1,#fff);display:flex;align-items:center;justify-content:center;font-size:12px;font-weight:600}',
-    '.tx{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}'
+    '.tx{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}',
+    ':host([data-c]) .pill{width:var(--hs,32px);padding:0 4px;justify-content:center}',
+    ':host([data-c]) .tx{display:none}'
   ].join('\n');
 
   var PILL_HOST = 'all:initial;display:inline-flex;flex:none;align-items:center;margin:0 2px;';
@@ -490,6 +492,7 @@
       size = 32;
       pillHost.style.cssText = PILL_HOST + '--hs:32px;';
     }
+    compact(false);
     tidyNav();
     refreshVisibility();
   }
@@ -506,6 +509,7 @@
       size = s;
       pillHost.style.cssText = PILL_HOST + '--hs:' + s + 'px;';
     }
+    compact(false);
     tidyNav();
     refreshVisibility();
   }
@@ -517,6 +521,7 @@
       size = 32;
       pillHost.style.cssText = PILL_HOST + '--hs:32px;flex:0 1 auto;min-width:0;order:1;';
     }
+    compact(false);
     refreshVisibility();
   }
 
@@ -602,11 +607,88 @@
       floatCss = css;
       pillHost.style.cssText = css;
     }
+    compact(false);
     refreshVisibility();
+  }
+
+  //A full-screen sheet with its own header (Settings) covers the page header. Both buttons then sit in the sheet's header, left of its close button.
+  //Claude draws it as [data-cds-mobile-sheet] / role=dialog with a .cds-band header and a .cds-btn-back close button. How to find it again: open Settings, pick the X with the blocker and read its classes.
+  var SHEET_SEL = '[data-cds-mobile-sheet],[role="dialog"]';
+
+  function sheetBand() {
+    var vw = window.innerWidth;
+    var vh = window.innerHeight;
+    var sheet = null;
+    var l = document.querySelectorAll(SHEET_SEL);
+    for (var i = 0; i < l.length && !sheet; i++) {
+      var r = l[i].getBoundingClientRect();
+      if (r.width < vw * 0.6 || r.height < vh * 0.4 || r.top > 160 || r.bottom < vh * 0.5) continue;
+      if (l[i].querySelector('[data-phone-sheet-close]') || !seeable(l[i])) continue;  //the phone sidebar has its own docking
+      sheet = l[i];
+    }
+    if (!sheet) return null;
+    var top = Math.max(0, sheet.getBoundingClientRect().top);
+    var zone = top + 80;
+    var close = null;
+    var bs = sheet.querySelectorAll('.cds-btn-back,button,[role="button"],a[href]');
+    for (var j = 0; j < bs.length; j++) {
+      var b = bs[j].getBoundingClientRect();
+      if (b.width < 16 || b.height < 16 || b.width > 96 || b.top < top - 4 || b.bottom > zone || b.left < vw * 0.5) continue;
+      if (!close || b.right > close.right) close = b;
+    }
+    //Right end of the title, so the pill can shrink to what is left of the row
+    var title = 0;
+    var w = document.createTreeWalker(sheet, NodeFilter.SHOW_TEXT);
+    var n;
+    for (var steps = 0; steps < 120 && (n = w.nextNode()); steps++) {
+      if (!n.nodeValue.trim() || !n.parentElement || n.parentElement.closest('button,[role="button"],a')) continue;
+      var rg = document.createRange();
+      rg.selectNodeContents(n);
+      var tr = rg.getBoundingClientRect();
+      if (tr.width < 1 || tr.top < top - 4 || tr.bottom > zone) continue;
+      title = Math.max(title, tr.right);
+    }
+    return { cy: close ? close.top + close.height / 2 : top + 28, edge: close ? close.left - 6 : vw - 12, title: title };
+  }
+
+  function compact(on) {
+    if (!pillHost || pillHost.hasAttribute('data-c') === on) return;
+    if (on) pillHost.setAttribute('data-c', '');
+    else pillHost.removeAttribute('data-c');
+  }
+
+  //Left of the element blocker button (32px and a 4px gap). The pill gives up its name before it runs into the title.
+  function floatSheet(b) {
+    if (pillHost.parentNode !== document.documentElement) document.documentElement.appendChild(pillHost);
+    var avail = b.edge - 36 - b.title - 8;
+    var narrow = avail < 72;
+    var pw = narrow ? 32 : Math.min(132, Math.round(avail));
+    var css = PILL_HOST + 'position:fixed;top:' + Math.round(b.cy - 16) + 'px;right:' + Math.max(8, Math.round(window.innerWidth - b.edge + 36)) + 'px;z-index:2147483646;--hs:32px;--pw:' + pw + 'px;';
+    if (mode !== 'sheet' || floatCss !== css) {
+      mode = 'sheet';
+      size = 0;
+      floatCss = css;
+      pillHost.style.cssText = css;
+    }
+    compact(narrow);
+    refreshVisibility();
+  }
+
+  //The page's dialogs read anything outside them as an outside tap, a focus escape or a scroll to block. Our own UI keeps these events to itself.
+  function isolate(el) {
+    ['pointerdown', 'pointerup', 'mousedown', 'mouseup', 'touchstart', 'touchmove', 'touchend', 'wheel', 'focusin', 'focusout', 'click'].forEach(function (t) {
+      el.addEventListener(t, function (e) { e.stopPropagation(); }, { passive: true });
+    });
   }
 
   //Header slot first, then the sign-in nav. Returns false when the page has neither yet.
   function place() {
+    var band = sheetBand();
+    if (band) {
+      seen = Date.now();
+      floatSheet(band);
+      return true;
+    }
     var row = sbRow();
     if (row) {
       seen = Date.now();
@@ -654,7 +736,7 @@
     if (document.hidden || !pillHost) return;
     ticks++;
     if (sheetHost && !sheetHost.isConnected && document.documentElement) document.documentElement.appendChild(sheetHost);
-    if (mode !== 'nav' && mode !== 'sb' && !sbRow() && inPlace() && stillShown() && ticks % 10) {
+    if (mode !== 'nav' && mode !== 'sb' && mode !== 'sheet' && !sheetBand() && !sbRow() && inPlace() && stillShown() && ticks % 10) {
       seen = Date.now();
     } else if (!place()) {
       if (overlayOpen()) seen = Date.now();
@@ -670,7 +752,7 @@
   function fastDock() {
     if (!pillHost) return;
     refreshVisibility();
-    if (fastQueued || inPlace()) return;
+    if (fastQueued || mode === 'sheet' || inPlace()) return;
     fastQueued = true;
     requestAnimationFrame(function () {
       fastQueued = false;
@@ -730,6 +812,8 @@
     ss.appendChild(backdrop);
     ss.appendChild(sheet);
     document.documentElement.appendChild(sheetHost);
+    isolate(pillHost);
+    isolate(sheetHost);
 
     document.addEventListener('keydown', function (e) {
       if (e.key === 'Escape' && sheet.classList.contains('on')) closeSheet();

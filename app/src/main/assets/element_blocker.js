@@ -1141,8 +1141,73 @@
     }
   }
 
+  //A full-screen sheet with its own header (Settings) covers the page header. Both buttons then sit in the sheet's header, left of its close button.
+  //Claude draws it as [data-cds-mobile-sheet] / role=dialog with a .cds-band header and a .cds-btn-back close button. How to find it again: open Settings, pick the X with the blocker and read its classes.
+  var SHEET_SEL = '[data-cds-mobile-sheet],[role="dialog"]';
+
+  function sheetBand() {
+    var vw = window.innerWidth;
+    var vh = window.innerHeight;
+    var sheet = null;
+    var l = document.querySelectorAll(SHEET_SEL);
+    for (var i = 0; i < l.length && !sheet; i++) {
+      var r = l[i].getBoundingClientRect();
+      if (r.width < vw * 0.6 || r.height < vh * 0.4 || r.top > 160 || r.bottom < vh * 0.5) continue;
+      if (l[i].querySelector('[data-phone-sheet-close]') || !seeable(l[i])) continue;  //the phone sidebar has its own docking
+      sheet = l[i];
+    }
+    if (!sheet) return null;
+    var top = Math.max(0, sheet.getBoundingClientRect().top);
+    var zone = top + 80;
+    var close = null;
+    var bs = sheet.querySelectorAll('.cds-btn-back,button,[role="button"],a[href]');
+    for (var j = 0; j < bs.length; j++) {
+      var b = bs[j].getBoundingClientRect();
+      if (b.width < 16 || b.height < 16 || b.width > 96 || b.top < top - 4 || b.bottom > zone || b.left < vw * 0.5) continue;
+      if (!close || b.right > close.right) close = b;
+    }
+    //Right end of the title, so the pill can shrink to what is left of the row
+    var title = 0;
+    var w = document.createTreeWalker(sheet, NodeFilter.SHOW_TEXT);
+    var n;
+    for (var steps = 0; steps < 120 && (n = w.nextNode()); steps++) {
+      if (!n.nodeValue.trim() || !n.parentElement || n.parentElement.closest('button,[role="button"],a')) continue;
+      var rg = document.createRange();
+      rg.selectNodeContents(n);
+      var tr = rg.getBoundingClientRect();
+      if (tr.width < 1 || tr.top < top - 4 || tr.bottom > zone) continue;
+      title = Math.max(title, tr.right);
+    }
+    return { cy: close ? close.top + close.height / 2 : top + 28, edge: close ? close.left - 6 : vw - 12, title: title };
+  }
+
+  function floatSheet(b) {
+    if (hdrHost.parentNode !== document.documentElement) document.documentElement.appendChild(hdrHost);
+    var css = HDR_HOST + 'position:fixed;top:' + Math.round(b.cy - 16) + 'px;right:' + Math.max(8, Math.round(window.innerWidth - b.edge)) + 'px;z-index:2147483646;--hs:32px;';
+    if (st.mode !== 'sheet' || st.css !== css) {
+      st.mode = 'sheet';
+      st.size = 0;
+      st.css = css;
+      hdrHost.style.cssText = css;
+    }
+    tidyNav();
+  }
+
+  //The page's dialogs read anything outside them as an outside tap, a focus escape or a scroll to block. That closed Settings on a tap, took focus from the selector field and froze the lists. Our own UI keeps these events to itself.
+  function isolate(el) {
+    ['pointerdown', 'pointerup', 'mousedown', 'mouseup', 'touchstart', 'touchmove', 'touchend', 'wheel', 'focusin', 'focusout', 'click'].forEach(function (t) {
+      el.addEventListener(t, function (e) { e.stopPropagation(); }, { passive: true });
+    });
+  }
+
   //Header slot first, then the sign-in nav. Returns false when the page has neither yet.
   function place() {
+    var band = sheetBand();
+    if (band) {
+      st.seen = Date.now();
+      floatSheet(band);
+      return true;
+    }
     var row = sbRow();
     if (row) {
       st.seen = Date.now();
@@ -1177,7 +1242,7 @@
   //Docks in the same frame the page draws its header, so the button is there with the header and not up to a third of a second later
   var fastQueued = false;
   function fastDock() {
-    if (!hdrHost || fastQueued || inPlace()) return;
+    if (!hdrHost || fastQueued || st.mode === 'sheet' || inPlace()) return;
     fastQueued = true;
     requestAnimationFrame(function () {
       fastQueued = false;
@@ -1408,6 +1473,8 @@
     });
     [backdrop, sheet, bar, pill, toastEl].forEach(function (e) { shadow.appendChild(e); });
     document.documentElement.appendChild(host);
+    isolate(host);
+    isolate(hdrHost);
     bindPickEvents();
     (window.__clBackHooks = window.__clBackHooks || []).push(function () {
       if (sheet.classList.contains('on')) {
