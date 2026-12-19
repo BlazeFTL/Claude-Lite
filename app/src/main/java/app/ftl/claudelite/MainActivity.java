@@ -128,6 +128,8 @@ public class MainActivity extends Activity {
     private static final String READY_JS_OBJECT = "claudeLiteReady";
     private static final String AWAKE_JS_OBJECT = "claudeLiteAwake";
     private static final String HAPTIC_JS_OBJECT = "claudeLiteHaptic";
+    private static final String COUNTER_JS_OBJECT = "claudeLiteCounter";
+    private final java.util.concurrent.atomic.AtomicBoolean tokenizerLoading = new java.util.concurrent.atomic.AtomicBoolean();
     private static final long AWAKE_MAX_MS = 150000;  //the page refreshes this while a reply streams, so a lost page cannot hold the screen on
     private final Runnable awakeExpire = () -> setKeepAwake(false);
     private static final long COVER_MAX_MS = 3500;  //never keep the page hidden longer than this
@@ -406,6 +408,17 @@ public class MainActivity extends Activity {
         //Element blocker button in the page header, next to the incognito icon
         if (WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
             WebViewCompat.addDocumentStartJavaScript(chatWebView, readAsset("element_blocker.js"),
+                    Collections.singleton(ORIGIN));
+        }
+
+        //Token and usage counter above the prompt box. The page asks for the tokenizer library once it needs an exact count.
+        if (WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER)
+                && WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
+            WebViewCompat.addWebMessageListener(chatWebView, COUNTER_JS_OBJECT, Collections.singleton(ORIGIN),
+                    (view, message, sourceOrigin, isMainFrame, replyProxy) -> {
+                        if (isMainFrame) sendTokenizer();
+                    });
+            WebViewCompat.addDocumentStartJavaScript(chatWebView, readAsset("claude_counter.js"),
                     Collections.singleton(ORIGIN));
         }
 
@@ -1254,6 +1267,22 @@ public class MainActivity extends Activity {
             exitedByBack = true;
             moveTaskToBack(true);  //keep the WebView alive, so the next open resumes instead of loading
         }
+    }
+
+    //Runs the tokenizer library in the current page, then tells the counter to count again. The library is downloaded on first use.
+    private void sendTokenizer() {
+        if (!tokenizerLoading.compareAndSet(false, true)) return;
+        final android.content.Context appContext = getApplicationContext();
+        new Thread(() -> {
+            String lib = TokenizerLib.get(appContext);
+            barHandler.post(() -> {
+                tokenizerLoading.set(false);
+                if (lib == null || chatWebView == null || isFinishing()) return;
+                String url = chatWebView.getUrl();
+                if (url == null || !url.startsWith(ORIGIN)) return;
+                chatWebView.evaluateJavascript(lib + "\n;try{window.__ccTok&&window.__ccTok()}catch(e){}", null);
+            });
+        }, "tokenizer-lib").start();
     }
 
     private String readAsset(String name) {

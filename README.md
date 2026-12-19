@@ -97,6 +97,7 @@ Scripts, fonts and images from <code>assets-proxy.anthropic.com</code> are kept 
 - **Files.** The picker honours the page's accept types and multi-select. **Upload or add files** opens the file picker directly, without the extra **Choose files or photos** step.
 - **Add sheet.** On narrow screens the + sheet loses the empty space below its last row. Camera opens the camera app, Photos opens the Files app showing images, Files opens the file picker. The tiles click the composer's hidden file input, so the Add files sheet is skipped. Without such an input they fall back to tapping **Choose files or photos** for you.
 - **Account button.** Sits left of the page's incognito icon, beside the element blocker, on the home screen and the sign-in pages only. It shows the signed in account name.
+- **Counter.** Token count, prompt cache timer and session and weekly usage bars above the prompt box. The token library (about 2 MB) is downloaded on first use and kept in app storage, so launch does not wait for it. Until it arrives the count is an estimate. Hidden while Settings or another full-screen sheet is open.
 - **Downloads.** Artifact and image blobs are saved to Downloads.
 - **Voice.** Microphone permission is requested on first use.
 - **Digital assistant.** Listed under Default digital assistant app. Home long-press opens the app with the prompt focused.
@@ -174,6 +175,8 @@ Requires JDK 17 and the Android SDK (compileSdk 35).
 | `app/src/main/assets/theme_sync.js` | Reports the page colour to the app |
 | `app/src/main/assets/add_sheet.js` | Add sheet tiles and rows, direct file picker |
 | `app/src/main/assets/account_switcher.js` | Account button and switcher sheet |
+| `app/src/main/assets/claude_counter.js` | Token, cache and usage counter above the prompt box |
+| `app/src/main/java/app/ftl/claudelite/TokenizerLib.java` | Downloads and stores the token library for the counter |
 | `app/src/main/assets/keep_awake.js` | Reports when a reply is streaming, to keep the screen on |
 | `app/src/main/assets/ready_signal.js` | Tells the app when the header and prompt box are drawn, to lift the launch cover |
 | `userscript/` | Element blocker as a userscript |
@@ -195,6 +198,7 @@ Claude's markup can change. If something stops working, start here.
 - The Add sheet trim measures the sheet instead of relying on class names: it removes padding, margin, empty spacers and fixed heights below the last row, re-anchors a top-placed sheet to the bottom, and slides the sheet down as a last resort. It re-runs for 2 seconds after the sheet opens, so rows that arrive late are covered. A second pass then measures the lowest text or icon in the sheet and shifts the sheet down with the CSS `translate` property by whatever gap is left, so it works whatever the page does to size the sheet.
 - Claude's header markup can change. The blocker docks into `#dframe-header-actions-slot`. If that is missing for 6 seconds, the icon floats at the top right instead.
 - The Add sheet script finds the menu by its roles and item labels (`Upload or add files`, `Choose files or photos`). If Claude renames them, the tiles and the direct picker stop working until the patterns in `add_sheet.js` are updated.
+- Settings is a full-screen sheet (`[data-cds-mobile-sheet]`, `.cds-band` header, `.cds-btn-back` close button). The element blocker and account buttons sit left of its close button, and the account button shrinks to its initial when the title leaves little room. If Claude renames those, update `sheetBand()` in `element_blocker.js` and `account_switcher.js`. Both scripts also keep taps, focus and scrolls inside their own UI from reaching the page's dialogs (`isolate()`), otherwise Settings closes when the blocker is tapped.
 - The account name comes from `.df-footer-name` when the sidebar is open, otherwise from `/api/account`.
 - The login captcha runs in a third-party frame, so third-party cookies are enabled for the WebView.
 
