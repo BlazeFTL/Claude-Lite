@@ -98,7 +98,7 @@ public class MainActivity extends Activity {
     private static final String LAST_CHAT = "last_chat_";  //per account: the chat that was open when the app left the screen
     private static boolean forceHome = false;  //an account switch starts on the home page, a crash or kill restore returns to the chat
     private static final long AWAY_SIDEBAR_MS = 1500;  //away at all: an open sidebar is closed again
-    private static final long STALE_MS = 10L * 60 * 1000;  //away this long: the kept page can show old state (usage limit notice, reset time), so it loads again
+    private static final long STALE_MS = 6L * 60 * 60 * 1000;  //away this long: longer than a usage limit window, so the kept page is loaded again
     private long leftAt = 0;  //when the app left the screen, 0 when it came back from a file picker or a link and keeps its page
     private boolean exitedByBack = false;  //left with the back button: the next open always starts on the home page
     private boolean coverable = false;
