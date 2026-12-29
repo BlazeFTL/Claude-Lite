@@ -9,6 +9,10 @@ on:
         description: Make release (bump version, build, publish)
         type: boolean
         default: false
+      shrink:
+        description: Reduce APK size (R8, shrink resources, WebP images, remove extra files)
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -16,6 +20,8 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-latest
+    env:
+      SHRINK: ${{ github.event_name == 'workflow_dispatch' && inputs.shrink }}
     steps:
       - uses: actions/checkout@v6
 
@@ -56,17 +62,29 @@ jobs:
           distribution: temurin
           cache: gradle
 
-      - name: Build debug APK
+      - name: Optimize images
+        if: env.SHRINK == 'true'
+        run: |
+          command -v cwebp >/dev/null || { sudo apt-get update -qq && sudo apt-get install -y -qq webp; }
+          find app/src/main/res -name '*.png' ! -name '*.9.png' -print0 | while IFS= read -r -d '' f; do
+            out="${f%.png}.webp"
+            cwebp -quiet -lossless -z 9 "$f" -o "$out"
+            if [ "$(stat -c%s "$out")" -lt "$(stat -c%s "$f")" ]; then rm "$f"; else rm "$out"; fi
+          done
+
+      - name: Build APK
         run: |
           chmod +x gradlew
-          ./gradlew assembleDebug --no-daemon
+          task=assembleDebug
+          if [ "$SHRINK" = "true" ]; then task=assembleRelease; fi
+          ./gradlew "$task" --no-daemon -Pshrink="$SHRINK"
 
       - name: Collect APK
         env:
           APK: ${{ steps.ver.outputs.apk }}
         run: |
           mkdir out
-          cp app/build/outputs/apk/debug/*.apk "out/$APK"
+          cp app/build/outputs/apk/*/*.apk "out/$APK"
 
       - uses: actions/upload-artifact@v7
         with:

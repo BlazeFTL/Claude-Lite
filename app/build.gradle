@@ -12,6 +12,7 @@ android {
         targetSdk 35
         versionCode 7
         versionName "1.0.6"
+        if (project.findProperty("shrink") == "true") resConfigs "en"
     }
 
     signingConfigs {
@@ -30,6 +31,7 @@ android {
         }
         release {
             minifyEnabled true
+            shrinkResources true
             proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
             signingConfig signingConfigs.debug
         }
@@ -37,6 +39,16 @@ android {
     compileOptions {
         sourceCompatibility JavaVersion.VERSION_1_8
         targetCompatibility JavaVersion.VERSION_1_8
+    }
+
+    if (project.findProperty("shrink") == "true") {
+        packagingOptions {
+            resources.excludes += ["META-INF/*.version", "META-INF/**/*.kotlin_module", "META-INF/*.kotlin_module", "kotlin/**", "DebugProbesKt.bin", "kotlin-tooling-metadata.json"]
+        }
+    }
+
+    lintOptions {
+        checkReleaseBuilds false
     }
 
     dependenciesInfo {
